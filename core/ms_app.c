@@ -2,6 +2,170 @@
 #include "ms_hal.h"
 #include <string.h>
 
+typedef struct {
+    uint16_t bar;
+    uint8_t  step;
+    uint8_t  playing;
+    uint8_t  auto_mode;
+    uint8_t  bpm;
+    uint8_t  swing;
+    uint8_t  chaos;
+    uint8_t  style;
+    uint8_t  mutes[4];
+    uint8_t  vols[4];
+    uint8_t  presets[4];
+    uint8_t  fx[8]; /* 0:flt_mix, 1:flt_cut, 2:sat_mix, 3:sat_drv, 4:dly_mix, 5:dly_fb, 6:rev_mix, 7:rev_dec */
+    uint8_t  fx_mask;
+    uint8_t  master_pk_pct;
+} ms_log_snap_t;
+
+#define FILL_LOG_SNAP(E) do { \
+    uint32_t ts = (E).seq.total_steps; \
+    out->bar = (uint16_t)((ts >> 4) & 0xFFFFu); \
+    out->step = (uint8_t)(ts & 15u); \
+    out->playing = (E).seq.playing ? 1u : 0u; \
+    out->auto_mode = (E).project.auto_mode ? 1u : 0u; \
+    out->bpm = (uint8_t)((E).project.bpm > 255u ? 255u : (E).project.bpm); \
+    out->swing = (E).project.swing; \
+    out->chaos = (E).project.chaos; \
+    out->style = (E).project.style; \
+    for (uint8_t t = 0u; t < 4u; ++t) { \
+        out->mutes[t] = (E).project.tracks[t].mute; \
+        out->vols[t] = (E).project.tracks[t].volume; \
+        out->presets[t] = (E).project.tracks[t].preset; \
+    } \
+    out->fx[0] = (E).project.fx.flt_mix; out->fx[1] = (E).project.fx.flt_cutoff; \
+    out->fx[2] = (E).project.fx.sat_mix; out->fx[3] = (E).project.fx.sat_drive; \
+    out->fx[4] = (E).project.fx.dly_mix; out->fx[5] = (E).project.fx.dly_fb; \
+    out->fx[6] = (E).project.fx.rev_mix; out->fx[7] = (E).project.fx.rev_decay; \
+    out->fx_mask = (uint8_t)(((E).project.fx.flt_mix > 0u ? 1u : 0u) | \
+                             ((E).project.fx.sat_mix > 0u ? 2u : 0u) | \
+                             ((E).project.fx.dly_mix > 0u ? 4u : 0u) | \
+                             ((E).project.fx.rev_mix > 0u ? 8u : 0u)); \
+    float mp = (E).mixer.master_peak * 100.0f; \
+    out->master_pk_pct = (uint8_t)(mp < 0.0f ? 0u : (mp > 100.0f ? 100u : (uint32_t)mp)); \
+} while (0)
+
+static bool extract_log_snap(const ms_app_t *app, ms_log_snap_t *out)
+{
+    if (!app || !out || app->mode != MS_MODE_APP) return false;
+    memset(out, 0, sizeof(*out));
+    switch (app->active_slot) {
+    case MS_SLOT_TECHNO:  FILL_LOG_SNAP(app->eng.techno);  return true;
+    case MS_SLOT_HOUSE:   FILL_LOG_SNAP(app->eng.house);   return true;
+    case MS_SLOT_DNB:     FILL_LOG_SNAP(app->eng.dnb);     return true;
+    case MS_SLOT_AMBIENT: FILL_LOG_SNAP(app->eng.ambient); return true;
+    case MS_SLOT_ACID:    FILL_LOG_SNAP(app->eng.acid);    return true;
+    case MS_SLOT_HOP:     FILL_LOG_SNAP(app->eng.hop);     return true;
+    case MS_SLOT_TRAP:    FILL_LOG_SNAP(app->eng.trap);    return true;
+    case MS_SLOT_DUB:     FILL_LOG_SNAP(app->eng.dub);     return true;
+    case MS_SLOT_WAVE:    FILL_LOG_SNAP(app->eng.wave);    return true;
+    case MS_SLOT_CHIP:    FILL_LOG_SNAP(app->eng.chip);    return true;
+    default: return false;
+    }
+}
+
+static uint8_t snap_flags(const ms_log_snap_t *s)
+{
+    return (uint8_t)((s->auto_mode ? 1u : 0u) | (s->playing ? 2u : 0u) | ((s->fx_mask & 0x0Fu) << 2));
+}
+
+static uint8_t abs_diff_u8(uint8_t a, uint8_t b)
+{
+    return (a >= b) ? (uint8_t)(a - b) : (uint8_t)(b - a);
+}
+
+static void mixlog_record_health(ms_app_t *app, const ms_log_snap_t *s)
+{
+    ms_hal_perf_t pf;
+    ms_hal_get_perf(&pf);
+    uint32_t drops = pf.midi_tx_drops + pf.midi_rx_drops;
+    if (drops > 255u) drops = 255u;
+    uint8_t skb = (uint8_t)((pf.sram_used_kb > 255u) ? (pf.sram_used_kb >> 1) : pf.sram_used_kb);
+    /* flags bit6 marks sram_kb>>1 scaling (>255 KB) */
+    uint8_t fl = (uint8_t)(snap_flags(s) | (pf.sram_used_kb > 255u ? 0x40u : 0u));
+    ms_mixlog_push(&app->mixlog, (uint8_t)app->active_slot, s->bar, s->step,
+                   MS_LOG_SYS_HEALTH, skb, (uint8_t)drops, s->master_pk_pct, fl);
+}
+
+static void mixlog_poll_state(ms_app_t *app)
+{
+    ms_log_snap_t s;
+    if (!extract_log_snap(app, &s)) return;
+    ms_mixlog_t *lg = &app->mixlog;
+    uint8_t slot = (uint8_t)app->active_slot;
+    uint8_t fl = snap_flags(&s);
+
+    if (!lg->snap_valid || lg->last_slot != slot) {
+        lg->snap_valid = true;
+        lg->last_slot = slot;
+        lg->last_playing = s.playing;
+        lg->last_auto = s.auto_mode;
+        lg->last_bpm = s.bpm;
+        lg->last_swing = s.swing;
+        lg->last_chaos = s.chaos;
+        memcpy(lg->last_mutes, s.mutes, 4u);
+        memcpy(lg->last_vols, s.vols, 4u);
+        memcpy(lg->last_presets, s.presets, 4u);
+        memcpy(lg->last_fx, s.fx, 8u);
+        lg->last_perf_bar = s.bar;
+        lg->last_health_bar = s.bar;
+        ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_SLOT_ENTER, s.bpm, s.style, s.chaos, fl);
+        mixlog_record_health(app, &s);
+        return;
+    }
+
+    if (s.playing != lg->last_playing) {
+        lg->last_playing = s.playing;
+        ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_PLAY_TOGGLE, s.playing, s.bpm, s.style, fl);
+    }
+    if (s.auto_mode != lg->last_auto) {
+        lg->last_auto = s.auto_mode;
+        ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_AUTOMIX, s.auto_mode, s.chaos, s.bpm, fl);
+    }
+    if (s.bpm != lg->last_bpm || s.swing != lg->last_swing || abs_diff_u8(s.chaos, lg->last_chaos) >= 6u) {
+        lg->last_bpm = s.bpm; lg->last_swing = s.swing; lg->last_chaos = s.chaos;
+        ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_BPM_SWING, s.bpm, s.swing, s.chaos, fl);
+    }
+    for (uint8_t t = 0u; t < 4u; ++t) {
+        if (s.mutes[t] != lg->last_mutes[t]) {
+            lg->last_mutes[t] = s.mutes[t];
+            ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_MUTE_TOGGLE, t, s.mutes[t], s.vols[t], fl);
+        }
+        if (abs_diff_u8(s.vols[t], lg->last_vols[t]) >= 4u) {
+            uint8_t oldv = lg->last_vols[t];
+            lg->last_vols[t] = s.vols[t];
+            ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_VOL_CHANGE, t, oldv, s.vols[t], fl);
+        }
+        if (s.presets[t] != lg->last_presets[t]) {
+            lg->last_presets[t] = s.presets[t];
+            ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_VARIATION, t, 2u, s.presets[t], fl);
+        }
+    }
+    for (uint8_t f = 0u; f < 8u; ++f) {
+        if (abs_diff_u8(s.fx[f], lg->last_fx[f]) >= 4u) {
+            uint8_t oldf = lg->last_fx[f];
+            lg->last_fx[f] = s.fx[f];
+            ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_FX_CHANGE, f, oldf, s.fx[f], fl);
+        }
+    }
+
+    /* Periodic Hardware Telemetry every 4 bars while playing (CPU%, Peak%, XRUN delta!) */
+    if (s.playing && (uint32_t)s.bar >= lg->last_perf_bar + 4u) {
+        lg->last_perf_bar = s.bar;
+        ms_hal_perf_t pf;
+        ms_hal_get_perf(&pf);
+        uint32_t dx = (pf.audio_xruns >= lg->last_xruns) ? (pf.audio_xruns - lg->last_xruns) : 0u;
+        lg->last_xruns = pf.audio_xruns;
+        if (dx > 255u) dx = 255u;
+        ms_mixlog_push(lg, slot, s.bar, s.step, MS_LOG_PERF_SNAP, pf.cpu_cur_pct, pf.cpu_peak_pct, (uint8_t)dx, fl);
+    }
+    if (s.playing && (uint32_t)s.bar >= lg->last_health_bar + 16u) {
+        lg->last_health_bar = s.bar;
+        mixlog_record_health(app, &s);
+    }
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #define MS_BARRIER() __asm__ volatile("" ::: "memory")
 #else
@@ -244,6 +408,9 @@ void ms_app_enter_launcher(ms_app_t *app)
     if (app->mode == MS_MODE_APP && active_dirty_token(app) != app->saved_gen) {
         (void)ms_app_save_active(app);
     }
+    (void)ms_mixlog_flush(&app->mixlog);
+    app->mixlog.snap_valid = false;
+    app->held_keys_mask = 0u;
     app->mode = MS_MODE_LAUNCHER;
     app->btn_home_down = false;
     app->btn_glo_down = false;
@@ -400,6 +567,9 @@ void ms_app_launch_slot(ms_app_t *app, ms_slot_id_t slot)
     app->combo_fired = false;
     app->launcher.active = false;
     app->mode = MS_MODE_APP;
+    app->mixlog.snap_valid = false;
+    app->held_keys_mask = 0u;
+    mixlog_poll_state(app);
     MS_BARRIER();
     ms_hal_audio_set_muted(false);
 }
@@ -421,6 +591,7 @@ void ms_app_init(ms_app_t *app, uint16_t *fb, uint32_t sample_rate)
         app->meta.seq_gen = 1u;
         app->meta_valid = false;
     }
+    ms_mixlog_init(&app->mixlog);
     ms_app_enter_launcher(app);
 }
 
@@ -474,11 +645,17 @@ void ms_app_service(ms_app_t *app, uint32_t dt_ms, uint32_t now_us)
     default: break;
     }
     uint32_t cur_gen = active_dirty_token(app);
+    mixlog_poll_state(app);
     if (cur_gen != app->saved_gen && app->last_edit_us == 0u) app->last_edit_us = now_us;
     if (active_manual_save_req(app) ||
         (!active_is_playing(app) && cur_gen != app->saved_gen && (now_us - app->last_edit_us >= 2000000u))) {
         (void)ms_app_save_active(app);
         app->last_edit_us = now_us;
+    }
+    /* Safe background flush of Mix Log to Flash only when playback is paused (>1s idle)! */
+    if (!active_is_playing(app) && app->mixlog.dirty &&
+        ((now_us / 1000u) - app->mixlog.last_evt_ms >= 1000u)) {
+        (void)ms_mixlog_flush(&app->mixlog);
     }
 }
 
@@ -524,6 +701,15 @@ void ms_app_on_button(ms_app_t *app, uint16_t btn_id, bool pressed)
     case MS_SLOT_CHIP: mch_ui_on_button(&app->ui.chip, &app->eng.chip, btn_id, pressed); break;
     default: break;
     }
+    /* Track SEL/ENV/LFO/EDIT pattern variation taps & GLO full-track regen in Mix Log */
+    if (!pressed && btn_id >= 3u && btn_id <= 6u) {
+        ms_log_snap_t s;
+        if (extract_log_snap(app, &s)) {
+            uint8_t t = (uint8_t)(btn_id - 3u);
+            ms_mixlog_push(&app->mixlog, (uint8_t)app->active_slot, s.bar, s.step,
+                           MS_LOG_VARIATION, t, 1u, s.presets[t], snap_flags(&s));
+        }
+    }
     app->last_edit_us = ms_hal_time_us();
 }
 
@@ -533,6 +719,17 @@ void ms_app_on_key(ms_app_t *app, uint16_t key_id, bool pressed)
     if (app->mode == MS_MODE_LAUNCHER) {
         if (pressed && key_id < MS_SLOT_COUNT) ms_app_launch_slot(app, (ms_slot_id_t)key_id);
         return;
+    }
+    if (key_id < 27u) {
+        if (pressed) app->held_keys_mask |= (1u << key_id);
+        else         app->held_keys_mask &= ~(1u << key_id);
+        uint8_t cnt = 0u;
+        for (uint8_t k = 0u; k < 27u; ++k) if (app->held_keys_mask & (1u << k)) cnt++;
+        ms_log_snap_t s;
+        if (extract_log_snap(app, &s)) {
+            ms_mixlog_push(&app->mixlog, (uint8_t)app->active_slot, s.bar, s.step,
+                           MS_LOG_CHOP_KEY, (uint8_t)key_id, pressed ? 1u : 0u, cnt, snap_flags(&s));
+        }
     }
     switch (app->active_slot) {
     case MS_SLOT_TECHNO: mtn_ui_on_key(&app->ui.techno, &app->eng.techno, key_id, pressed); break;
@@ -578,7 +775,9 @@ void ms_app_on_encoder(ms_app_t *app, uint16_t enc_id, int16_t delta)
 
 void ms_app_on_midi_byte(ms_app_t *app, uint8_t byte)
 {
-    if (!app || app->mode != MS_MODE_APP) return;
+    if (!app) return;
+    if (ms_mixlog_on_midi_byte(&app->mixlog, byte)) return;
+    if (app->mode != MS_MODE_APP) return;
     switch (app->active_slot) {
     case MS_SLOT_TECHNO: (void)mtn_engine_post_midi_byte(&app->eng.techno, byte); break;
     case MS_SLOT_HOUSE: (void)mhs_engine_post_midi_byte(&app->eng.house, byte); break;

@@ -764,77 +764,90 @@ void mhs_autojam_on_bar(mhs_autojam_t *aj, mhs_project_t *proj, uint32_t *rng)
     aj->bar_count++;
 
     float c = (float)proj->chaos * 0.01f;
-    uint32_t cycle = aj->bar_count & 15u; /* 16-bar Hip-Hop DJ phrasing cycle */
+    uint32_t cycle = aj->bar_count & 15u;          /* 16-bar DJ phrasing cycle */
+    uint32_t arch  = (aj->bar_count >> 4) & 3u;    /* 4 alternating arrangement archetypes! */
 
-    /* Restore clean FX & mutes on phrase downbeats */
+    /* Bar 1 & Bar 9: Phrase anchors — restore clean FX & unmute with organic fader swell */
     if (cycle == 0u || cycle == 8u) {
         aj->phase = (cycle == 0u) ? 0u : 3u; /* GRV / HOK */
         for (uint8_t t = 0u; t < MHS_NUM_TRACKS; ++t) {
             proj->tracks[t].mute = 0u;
-            proj->tracks[t].volume = aj->target_volumes[t];
+            if (proj->tracks[t].volume < aj->target_volumes[t]) {
+                proj->tracks[t].volume = aj->target_volumes[t];
+            }
         }
         proj->fx.flt_cutoff = aj->saved_flt_cut;
         proj->fx.flt_mix    = aj->saved_flt_mix;
         proj->fx.dly_mix    = aj->saved_dly_mix;
         proj->fx.dly_fb     = aj->saved_dly_fb;
-        /* Hook entry: evolve 1 melodic/drum track harmonically scaled by CAOS */
-        if (cycle == 8u && mhs_rng_unif(rng) < 0.45f + 0.50f * c) {
+        if (cycle == 8u && mhs_rng_unif(rng) < 0.48f + 0.45f * c) {
             uint8_t t = (uint8_t)(mhs_rng_next(rng) % MHS_NUM_TRACKS);
             mhs_gen_vary_track_pattern(proj, t, rng);
         }
+    } else if (cycle == 2u && arch == 1u) {
+        /* Archetype 1 (Progressive Fader-Riding): smoothly dip Mid/Hi volume instead of hard mute! */
+        aj->phase = 4u;
+        proj->tracks[MHS_TRK_HI].volume  = (uint8_t)(aj->target_volumes[MHS_TRK_HI] / 2u);
+        proj->tracks[MHS_TRK_MID].volume = (uint8_t)(aj->target_volumes[MHS_TRK_MID] * 2u / 3u);
     } else if (cycle == 3u) {
-        /* Bar 4: Hip-Hop Pre-Phrase DJ Filter Build + Dub Echo accent */
         aj->phase = 1u; /* BLD */
-        if (c > 0.15f) {
-            proj->fx.flt_mix = (uint8_t)(30u + (uint8_t)(c * 40.0f));
-            proj->fx.flt_cutoff = (mhs_rng_next(rng) & 1u) ? 62u : 36u;
+        if (c > 0.12f) {
+            proj->fx.flt_mix = (uint8_t)(28u + (uint8_t)(c * 42.0f));
+            proj->fx.flt_cutoff = (arch == 2u) ? 34u : 64u; /* Dub LPF dip vs Club HPF rise */
         }
     } else if (cycle == 4u) {
-        /* Bar 5: Bass Swap / Stripped Verse Pocket (drop Hi so Drums+Bass+Mid punch) */
         aj->phase = 4u; /* SWP */
         proj->fx.flt_mix = aj->saved_flt_mix;
         proj->fx.flt_cutoff = aj->saved_flt_cut;
-        if (mhs_rng_unif(rng) < 0.55f + 0.30f * c) {
+        if (arch == 3u) {
+            /* Dynamic breakdown: strip Hi & dim Mid */
+            proj->tracks[MHS_TRK_HI].mute = 1u;
+            proj->tracks[MHS_TRK_MID].volume = (uint8_t)(aj->target_volumes[MHS_TRK_MID] / 2u);
+        } else if (mhs_rng_unif(rng) < 0.55f + 0.30f * c) {
             proj->tracks[MHS_TRK_HI].mute = 1u;
         }
     } else if (cycle == 7u) {
-        /* Bar 8: Classic 1-Bar Hip-Hop Kick/Bass Drop-Out + Post-Fader Dub Echo Throw! */
+        /* Bar 8: Classic 1-Bar Pre-Drop Tension + Post-Fader Dub Echo Throw */
         aj->phase = 2u; /* DRP */
         proj->tracks[MHS_TRK_HI].mute = 0u;
         proj->tracks[MHS_TRK_BASS].mute = 1u;
-        if (c > 0.35f) proj->tracks[MHS_TRK_DRUMS].mute = 1u;
-        proj->fx.dly_mix = (uint8_t)(28u + (uint8_t)(c * 32.0f));
-        proj->fx.dly_fb  = (uint8_t)(48u + (uint8_t)(c * 24.0f));
+        if (c > 0.32f || arch == 3u) proj->tracks[MHS_TRK_DRUMS].mute = 1u;
+        proj->fx.dly_mix = (uint8_t)(26u + (uint8_t)(c * 34.0f));
+        proj->fx.dly_fb  = (uint8_t)(46u + (uint8_t)(c * 26.0f));
     } else if (cycle == 11u) {
-        /* Bar 12: Dub Echo Throw on Mid/Hi while Drums+Bass roll */
         aj->phase = 5u; /* DUB */
-        if (c > 0.20f) {
-            proj->fx.dly_mix = (uint8_t)(24u + (uint8_t)(c * 34.0f));
-            proj->fx.dly_fb  = (uint8_t)(42u + (uint8_t)(c * 28.0f));
+        if (c > 0.18f) {
+            proj->fx.dly_mix = (uint8_t)(22u + (uint8_t)(c * 36.0f));
+            proj->fx.dly_fb  = (uint8_t)(40u + (uint8_t)(c * 30.0f));
+            if (arch == 2u) {
+                proj->fx.flt_mix = 36u;
+                proj->fx.flt_cutoff = 38u;
+            }
         }
     } else if (cycle == 12u) {
-        /* Bar 13: Clean return + CAOS-guided timbre morph */
         aj->phase = 6u; /* VAR */
         proj->fx.dly_mix = aj->saved_dly_mix;
         proj->fx.dly_fb  = aj->saved_dly_fb;
-        if (c > 0.20f && mhs_rng_unif(rng) < 0.45f + 0.50f * c) {
+        proj->fx.flt_mix = aj->saved_flt_mix;
+        proj->fx.flt_cutoff = aj->saved_flt_cut;
+        if (c > 0.18f && mhs_rng_unif(rng) < 0.50f + 0.45f * c) {
             uint8_t t = (uint8_t)(1u + (mhs_rng_next(rng) % 3u));
             mhs_gen_mutate_track_params(proj, t, rng);
         }
     } else if (cycle == 15u) {
-        /* Bar 16: Turnaround HPF rise + subtle Drum variation before next 16-bar cycle */
         aj->phase = 1u; /* BLD */
-        proj->fx.flt_mix = (uint8_t)(35u + (uint8_t)(c * 42.0f));
-        proj->fx.flt_cutoff = 66u;
-        if (mhs_rng_unif(rng) < 0.40f + 0.50f * c) {
+        proj->fx.flt_mix = (uint8_t)(34u + (uint8_t)(c * 42.0f));
+        proj->fx.flt_cutoff = 67u;
+        if (mhs_rng_unif(rng) < 0.45f + 0.45f * c) {
             mhs_gen_vary_track_pattern(proj, MHS_TRK_DRUMS, rng);
         }
     }
 
-    /* Smoothly swell any manually lowered active channel back up to target mix volume */
+    /* Smooth continuous fader-riding recovery for any active lowered channel */
     for (uint8_t t = 0u; t < MHS_NUM_TRACKS; ++t) {
         if (!proj->tracks[t].mute && proj->tracks[t].volume < aj->target_volumes[t]) {
-            uint8_t next_v = (uint8_t)(proj->tracks[t].volume + 20u);
+            uint8_t step_v = (arch == 1u) ? 14u : 22u;
+            uint8_t next_v = (uint8_t)(proj->tracks[t].volume + step_v);
             proj->tracks[t].volume = (next_v > aj->target_volumes[t]) ? aj->target_volumes[t] : next_v;
         }
     }

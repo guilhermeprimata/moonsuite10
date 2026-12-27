@@ -470,9 +470,9 @@ size_t ms_hal_midi_recv(ms_midi_port_t port, uint8_t *buf, size_t max_len)
             uint32_t pkt = midi_in_q[mi_r % MQ];
             uint32_t cin = pkt & 0x0Fu;
             size_t need = 0u;
-            if (cin == 0xFu) need = 1u;
-            else if (cin == 0xCu || cin == 0xDu) need = 2u;
-            else if (cin >= 8u && cin <= 0xEu) need = 3u;
+            if (cin == 0xFu || cin == 5u) need = 1u;
+            else if (cin == 0xCu || cin == 0xDu || cin == 6u) need = 2u;
+            else if ((cin >= 8u && cin <= 0xEu) || cin == 4u || cin == 7u) need = 3u;
             if (need == 0u) { mi_r++; continue; }
             if (out + need > max_len) break;
             buf[out++] = (uint8_t)((pkt >> 8) & 0xFFu);
@@ -532,6 +532,20 @@ bool ms_hal_flash_write(uint32_t addr, const void *src, size_t len)
 
 uint32_t ms_hal_time_us(void) { return g_ms * 1000u; }
 uint8_t  ms_hal_cpu_load_pct(void) { return g_cpu_load; }
+
+void ms_hal_get_perf(ms_hal_perf_t *out_perf)
+{
+    if (!out_perf) return;
+    uint32_t ram_b = (uint32_t)((uintptr_t)_data_end - (uintptr_t)_data_start) +
+                     (uint32_t)((uintptr_t)_bss_end  - (uintptr_t)_bss_start);
+    out_perf->cpu_cur_pct   = g_cpu_load;
+    out_perf->cpu_peak_pct  = g_cpu_peak;
+    out_perf->sram_used_kb  = (uint16_t)((ram_b + 512u) / 1024u);
+    out_perf->audio_xruns   = g_audio_late;
+    out_perf->audio_blocks  = g_audio_blocks;
+    out_perf->midi_tx_drops = g_midi_tx_drops;
+    out_perf->midi_rx_drops = g_midi_rx_drops;
+}
 
 void ms_fm1_bsp_boot_init(void)
 {

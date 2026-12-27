@@ -47,7 +47,7 @@ add_library(mch_core STATIC ${MCH_SRCS})
 target_include_directories(mch_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cores/moonchip/include")
 target_link_libraries(mch_core PUBLIC m)
 
-add_library(ms_core STATIC core/ms_app.c core/ms_launcher.c)
+add_library(ms_core STATIC core/ms_app.c core/ms_launcher.c core/ms_mixlog.c)
 target_include_directories(ms_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/core/include" "${CMAKE_CURRENT_SOURCE_DIR}/hal")
 target_link_libraries(ms_core PUBLIC mtn_core mhs_core mnb_core mab_core mna_core mhp_core mtr_core mdb_core mwv_core mch_core)
 

@@ -60,9 +60,20 @@ bool ms_hal_flash_read(uint32_t addr, void *dst, size_t len);
 bool ms_hal_flash_erase4k(uint32_t addr);
 bool ms_hal_flash_write(uint32_t addr, const void *src, size_t len);
 
-/* --- Timing & CPU telemetry --- */
+/* --- Timing, CPU & Hardware Telemetry --- */
+typedef struct {
+    uint8_t  cpu_cur_pct;
+    uint8_t  cpu_peak_pct;
+    uint16_t sram_used_kb;
+    uint32_t audio_xruns;
+    uint32_t audio_blocks;
+    uint32_t midi_tx_drops;
+    uint32_t midi_rx_drops;
+} ms_hal_perf_t;
+
 uint32_t ms_hal_time_us(void);
 uint8_t  ms_hal_cpu_load_pct(void);
+void     ms_hal_get_perf(ms_hal_perf_t *out_perf);
 bool     ms_hal_midi_consume_panic(void);
 
 #ifdef __cplusplus

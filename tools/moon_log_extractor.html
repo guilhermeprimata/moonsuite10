@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<title>MOONSUITE 10 — Mix Log &amp; FM-1 Telemetry Extractor (WebMIDI)</title>
+<style>
+  body { background:#0a0d18; color:#e8f0ff; font-family:monospace; max-width:900px; margin:28px auto; padding:0 16px; }
+  h1 { color:#30ff90; margin-bottom:4px; }
+  .bar { display:flex; gap:10px; flex-wrap:wrap; margin:16px 0; }
+  button { background:#1c2540; color:#fff; border:1px solid #30ff90; padding:10px 16px; cursor:pointer; font-family:monospace; font-weight:bold; }
+  button:hover { background:#30ff90; color:#0a0d18; }
+  button.warn { border-color:#ff5050; color:#ff9090; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin:14px 0; }
+  .card { background:#131a2e; border:1px solid #2b385e; padding:12px; }
+  .val { font-size:22px; color:#00f0ff; font-weight:bold; }
+  pre { background:#06080f; border:1px solid #222c4a; padding:12px; max-height:360px; overflow:auto; font-size:12px; }
+</style>
+</head>
+<body>
+<h1>MOONSUITE 10 — Mix Log &amp; Telemetry Extractor</h1>
+<p>Conecte seu <b>M-VAVE FM-1</b> via USB (Chrome/Edge) e clique em <b>Conectar FM-1</b>.</p>
+<div class="bar">
+  <button id="btnConn">1. Conectar FM-1 (WebMIDI)</button>
+  <button id="btnPing">Live Telemetry Ping</button>
+  <button id="btnDump">2. Extrair Log Completo (.JSON)</button>
+  <button id="btnClear" class="warn">Limpar Log na Flash do FM-1</button>
+</div>
+<div class="grid">
+  <div class="card"><div>Status</div><div class="val" id="st">Desconectado</div></div>
+  <div class="card"><div>Eventos Gravados</div><div class="val" id="evc">-</div></div>
+  <div class="card"><div>CPU Atual / Pico</div><div class="val" id="cpu">-</div></div>
+  <div class="card"><div>SRAM / XRUNs</div><div class="val" id="ram">-</div></div>
+</div>
+<pre id="out">Aguardando conexão WebMIDI...</pre>
+<script>
+const SLOTS = ["MoonTechno","MoonHouse","MoonDnB","MoonAmbient","MoonAcid","MoonHop","MoonTrap","MoonDub","MoonWave","MoonChip"];
+const TYPES = {1:"SLOT_ENTER",2:"MUTE_TOGGLE",3:"VOL_CHANGE",4:"FX_CHANGE",5:"CHOP_KEY",6:"VARIATION",7:"AUTOMIX",8:"PLAY_TOGGLE",9:"PERF_SNAP",10:"SYS_HEALTH",11:"BPM_SWING"};
+let midiIn = null, midiOut = null, dumpHeader = {}, dumpEvents = [];
+const log = (s) => { const el = document.getElementById('out'); el.textContent += s + "\n"; el.scrollTop = el.scrollHeight; };
+
+function unpack7(arr) {
+  const out = [];
+  for (let i = 0; i < arr.length;) {
+    const msb = arr[i++];
+    for (let j = 0; j < 7 && i < arr.length; j++, i++) out.push(arr[i] | ((msb & (1 << j)) ? 0x80 : 0));
+  }
+  return new Uint8Array(out);
+}
+
+function onMidi(e) {
+  const d = e.data;
+  if (d.length < 7 || d[0] !== 0xF0 || d[1] !== 0x7D || d[2] !== 0x4D || d[3] !== 0x4C) return;
+  const tag = String.fromCharCode(d[4]);
+  if (tag === 'H' && d.length >= 16) {
+    dumpHeader = {
+      proto_ver: d[5],
+      total_events_reported: (d[6] << 7) | d[7],
+      sram_used_kb: d[8] | (d[9] << 7),
+      cpu_cur_pct: d[10], cpu_peak_pct: d[11],
+      audio_xruns: d[12], midi_drops: d[13], write_sector: d[14]
+    };
+    document.getElementById('evc').textContent = dumpHeader.total_events_reported;
+    document.getElementById('cpu').textContent = `${dumpHeader.cpu_cur_pct}% / ${dumpHeader.cpu_peak_pct}%`;
+    document.getElementById('ram').textContent = `${dumpHeader.sram_used_kb}K / ${dumpHeader.audio_xruns}`;
+    log("[HEADER] " + JSON.stringify(dumpHeader));
+  } else if (tag === 'D') {
+    const cnt = d[6], raw = unpack7(d.slice(7, -1));
+    for (let k = 0; k < cnt; k++) {
+      const o = k * 8; if (o + 8 > raw.length) break;
+      const bar = raw[o] | (raw[o+1] << 8), ss = raw[o+2], et = raw[o+3], a = raw[o+4], b = raw[o+5], c = raw[o+6], fl = raw[o+7];
+      const slot = (ss >> 4) & 15, step = ss & 15;
+      dumpEvents.push({ bar, bar_in_16:(bar%16)+1, step, slot_id:slot, engine:SLOTS[slot]||`slot_${slot}`, type:TYPES[et]||et, a, b, c, auto_mode:!!(fl&1), playing:!!(fl&2), fx_active_mask:(fl>>2)&15 });
+    }
+  } else if (tag === 'E') {
+    log(`[DONE] Extraídos ${dumpEvents.length} eventos! Iniciando download JSON...`);
+    const blob = new Blob([JSON.stringify({ header: dumpHeader, events: dumpEvents }, null, 2)], { type: "application/json" });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `moon_mixlog_${new Date().toISOString().replace(/[:.]/g,'-')}.json`;
+    a.click();
+  } else if (tag === 'K') {
+    log("[CLEAR] Log na Flash apagado com sucesso!");
+    document.getElementById('evc').textContent = "0";
+  }
+}
+
+document.getElementById('btnConn').onclick = async () => {
+  const access = await navigator.requestMIDIAccess({ sysex: true });
+  midiIn = [...access.inputs.values()].find(p => /moon|fm-1|primata/i.test(p.name)) || [...access.inputs.values()][0];
+  midiOut = [...access.outputs.values()].find(p => /moon|fm-1|primata/i.test(p.name)) || [...access.outputs.values()][0];
+  if (!midiIn || !midiOut) { log("ERRO: porta USB MIDI do FM-1 não encontrada!"); return; }
+  midiIn.onmidimessage = onMidi;
+  document.getElementById('st').textContent = "Conectado";
+  log(`Conectado: IN=${midiIn.name} | OUT=${midiOut.name}`);
+  midiOut.send([0xF0, 0x7D, 0x4D, 0x4C, 0x50, 0x01, 0xF7]);
+};
+document.getElementById('btnPing').onclick = () => midiOut && midiOut.send([0xF0, 0x7D, 0x4D, 0x4C, 0x50, 0x01, 0xF7]);
+document.getElementById('btnDump').onclick = () => { if (!midiOut) return; dumpEvents = []; log("Solicitando dump completo..."); midiOut.send([0xF0, 0x7D, 0x4D, 0x4C, 0x52, 0x01, 0xF7]); };
+document.getElementById('btnClear').onclick = () => midiOut && confirm("Apagar o log gravado na Flash do FM-1?") && midiOut.send([0xF0, 0x7D, 0x4D, 0x4C, 0x43, 0x01, 0xF7]);
+</script>
+</body>
+</html>

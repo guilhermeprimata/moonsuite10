@@ -52,6 +52,7 @@ int main(void)
             for (size_t i = 0u; i < nt; ++i) ms_app_on_midi_byte(&g_app, mbuf[i]);
             size_t tx = ms_app_pop_midi_tx(&g_app, mbuf, sizeof(mbuf));
             for (size_t i = 0u; i < tx; ++i) (void)ms_hal_midi_send(MS_MIDI_USB, &mbuf[i], 1u);
+            ms_mixlog_service_tx(&g_app.mixlog);
         }
 
         uint32_t now_us = ms_hal_time_us();

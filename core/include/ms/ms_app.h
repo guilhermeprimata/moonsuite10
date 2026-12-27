@@ -31,6 +31,7 @@
 #include "mch/engine.h"
 #include "mch/ui.h"
 #include "mch/storage.h"
+#include "ms/ms_mixlog.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -152,6 +153,8 @@ typedef struct {
 
     ms_meta_t         meta;
     bool              meta_valid;
+    ms_mixlog_t       mixlog;
+    uint32_t          held_keys_mask;
     uint16_t         *fb;
 } ms_app_t;
 
