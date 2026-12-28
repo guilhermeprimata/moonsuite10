@@ -8,16 +8,16 @@ void mdb_project_init_default(mdb_project_t *proj)
     memset(proj, 0, sizeof(*proj));
     proj->magic        = MDB_PROJECT_MAGIC;
     proj->version      = MDB_FORMAT_VERSION;
-    proj->bpm          = 82u; /* Iconic 94 BPM West Coast Hip-Hop pocket */
-    proj->swing        = 58u; /* Subtle MPC groove */
+    proj->bpm          = 74u; /* Authentic Roots One-Drop Dub pocket (65-85 BPM) */
+    proj->swing        = 58u; /* Organic Jamaican skank shuffle */
     proj->chaos        = 35u; /* Creative sweet spot */
-    proj->style        = MDB_STYLE_WESTCOAST;
-    proj->root_pc      = 2u;  /* D Dorian / Minor */
-    proj->scale        = MDB_SCALE_DORIAN;
+    proj->style        = MDB_STYLE_WESTCOAST; /* Slot 0 = 1-DROP */
+    proj->root_pc      = 9u;  /* A Minor / Mixolydian (research baseline) */
+    proj->scale        = MDB_SCALE_AEOLIAN;
     proj->active_scene = 0u;
     proj->auto_mode    = 0u;
-    proj->sidechain    = 38u;
-    proj->rng_seed     = 0x19940913u;
+    proj->sidechain    = 14u; /* Organic Dub: Bass leads naturally without EDM pumping! */
+    proj->rng_seed     = 0x1976074u;
 
     /* Track defaults: 16 steps, balanced punchy mix */
     static const uint8_t k_def_vol[MDB_NUM_TRACKS] = { 86u, 94u, 78u, 66u };
@@ -56,10 +56,10 @@ void mdb_project_init_default(mdb_project_t *proj)
     proj->fx.rev_size   = 50u;
     proj->fx.rev_mix    = 26u;  /* Light studio room glue */
 
-    /* Populate initial West Coast 90s Hip-Hop showcase groove */
+    /* Populate initial Roots One-Drop Dub showcase riddim */
     uint32_t seed = proj->rng_seed;
     mdb_gen_full_beat(proj, &seed);
-    proj->bpm = 82u;
+    proj->bpm = 74u;
     proj->swing = 58u;
     proj->rng_seed = seed;
 }
@@ -183,6 +183,7 @@ void mdb_engine_process(mdb_engine_t *eng, float *out_lr, uint32_t frames)
                 mdb_seq_tick_sample(&eng->seq, &eng->project, &eng->drums, &eng->bass, &eng->mid, &eng->hi, &eng->rng);
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 /* Advance remaining (sub - 1) samples in step counter */
                 eng->seq.sample_in_step += (sub - 1u);
@@ -192,6 +193,7 @@ void mdb_engine_process(mdb_engine_t *eng, float *out_lr, uint32_t frames)
             } else {
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 eng->seq.sample_in_step += sub;
                 if (eng->seq.sample_in_step >= eng->seq.cur_step_len_samples) {
@@ -222,6 +224,9 @@ void mdb_engine_process(mdb_engine_t *eng, float *out_lr, uint32_t frames)
 
         mdb_mixer_fx_process(&eng->mixer, &eng->project, in_l, in_r,
                              eng->drums.kick_env_out, &out_lr[done * 2u], sub);
+        if (eng->seq.playing) {
+            mdb_seq_advance_pending(&eng->seq, &eng->project, &eng->drums, sub);
+        }
         done += sub;
     }
 }

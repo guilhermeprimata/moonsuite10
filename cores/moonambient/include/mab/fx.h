@@ -49,8 +49,11 @@ typedef struct {
     uint8_t       rev_decim;
     float         rev_last_l, rev_last_r;
     float         rev_mix_sm;
+    mab_onepole_t rev_hp_l, rev_hp_r;       /* RUL-AMB-002: 300 Hz reverb return HPF */
+    mab_onepole_t rev_lp_out_l, rev_lp_out_r; /* RUL-AMB-002: 8.5 kHz silky tail LPF */
+    mab_onepole_t sub_mono_hp;              /* R-AMBIENT-mono: strict mono sub < 120 Hz */
 
-    /* Master Bus Glue & Limiter */
+    /* Master Bus Microdynamics & Limiter */
     float         comp_env;
     float         lim_env;
     float         scope[64];

@@ -21,8 +21,18 @@ void mna_mixer_fx_init(mna_mixer_fx_t *m, float sr)
     mna_onepole_init(&m->dly_lp_r);
     mna_onepole_init(&m->dly_hp_l);
     mna_onepole_init(&m->dly_hp_r);
-    mna_onepole_set(&m->dly_hp_l, 220.0f, m->sr * 0.5f);
-    mna_onepole_set(&m->dly_hp_r, 220.0f, m->sr * 0.5f);
+    mna_onepole_set(&m->dly_hp_l, 200.0f, m->sr * 0.5f);
+    mna_onepole_set(&m->dly_hp_r, 200.0f, m->sr * 0.5f);
+    mna_onepole_init(&m->rev_hp_l);
+    mna_onepole_init(&m->rev_hp_r);
+    mna_onepole_set(&m->rev_hp_l, 260.0f, m->sr * 0.5f);
+    mna_onepole_set(&m->rev_hp_r, 260.0f, m->sr * 0.5f);
+    mna_onepole_init(&m->sub_mono_hp);
+    mna_onepole_set(&m->sub_mono_hp, 140.0f, m->sr);
+    mna_onepole_init(&m->acid_hp_l);
+    mna_onepole_init(&m->acid_hp_r);
+    mna_onepole_set(&m->acid_hp_l, 1200.0f, m->sr);
+    mna_onepole_set(&m->acid_hp_r, 1200.0f, m->sr);
     mna_chop_init(&m->chop, m->sr);
 }
 
@@ -158,6 +168,22 @@ void mna_mixer_fx_process(mna_mixer_fx_t *m,
 
             float sl   = in_l[t][i] * g * pan_l[t];
             float sr_v = in_r[t][i] * g * pan_r[t];
+            /* RUL-ACID-003: Gentle high-mid resonance peak tamer on Acid A/B (>1.2 kHz)
+             * preserves liquid squelch while preventing harsh resonant spikes on FM-1 speaker */
+            if (t == MNA_TRK_ACID_A || t == MNA_TRK_ACID_B) {
+                float hi_l = mna_onepole_hp(&m->acid_hp_l, sl);
+                float hi_r = (t == MNA_TRK_ACID_A) ? hi_l : mna_onepole_hp(&m->acid_hp_r, sr_v);
+                float ah = (hi_l < 0.0f ? -hi_l : hi_l);
+                float bh = (hi_r < 0.0f ? -hi_r : hi_r);
+                float hpk = (ah > bh) ? ah : bh;
+                if (hpk > m->acid_reso_env) m->acid_reso_env += (hpk - m->acid_reso_env) * 0.08f;
+                else m->acid_reso_env += (hpk - m->acid_reso_env) * 0.002f;
+                if (m->acid_reso_env > 0.42f) {
+                    float trim = mna_clampf((m->acid_reso_env - 0.42f) * 0.55f, 0.0f, 0.38f);
+                    sl   -= hi_l * trim;
+                    sr_v -= hi_r * trim;
+                }
+            }
             float cw = cmix[t];
             float dw = 1.0f - cw;
             cl += sl * cw;
@@ -228,10 +254,10 @@ void mna_mixer_fx_process(mna_mixer_fx_t *m,
                 float dr = (float)m->dly_buf_r[rr] * (1.0f / 32767.0f);
                 dl = mna_onepole_hp(&m->dly_hp_l, mna_onepole_lp(&m->dly_lp_l, dl));
                 dr = mna_onepole_hp(&m->dly_hp_r, mna_onepole_lp(&m->dly_lp_r, dr));
-                float wl = mna_soft_clip(sum_l + dr * dly_fb);
-                float wr = mna_soft_clip(sum_r + dl * dly_fb);
-                m->dly_buf_l[m->dly_w] = (int16_t)(mna_clampf(wl, -1.0f, 1.0f) * 32767.0f);
-                m->dly_buf_r[m->dly_w] = (int16_t)(mna_clampf(wr, -1.0f, 1.0f) * 32767.0f);
+                float wl = mna_soft_clip((sum_l + dr * dly_fb) * 0.92f);
+                float wr = mna_soft_clip((sum_r + dl * dly_fb) * 0.92f);
+                m->dly_buf_l[m->dly_w] = (int16_t)(mna_clampf(wl, -0.95f, 0.95f) * 32767.0f);
+                m->dly_buf_r[m->dly_w] = (int16_t)(mna_clampf(wr, -0.95f, 0.95f) * 32767.0f);
                 m->dly_w = (m->dly_w + 1u) & (MNA_DELAY_MAX_SAMPLES - 1u);
                 m->dly_last_l = dl;
                 m->dly_last_r = dr;
@@ -266,11 +292,19 @@ void mna_mixer_fx_process(mna_mixer_fx_t *m,
                 if (++m->rev_i1 >= MNA_REV_D1) m->rev_i1 = 0u;
                 if (++m->rev_i2 >= MNA_REV_D2) m->rev_i2 = 0u;
                 if (++m->rev_i3 >= MNA_REV_D3) m->rev_i3 = 0u;
-                m->rev_last_l = (y0 + y2 * 0.85f - y1 * 0.25f) * 0.56f;
-                m->rev_last_r = (y1 + y3 * 0.85f - y0 * 0.25f) * 0.56f;
+                m->rev_last_l = mna_onepole_hp(&m->rev_hp_l, (y0 + y2 * 0.85f - y1 * 0.25f) * 0.56f);
+                m->rev_last_r = mna_onepole_hp(&m->rev_hp_r, (y1 + y3 * 0.85f - y0 * 0.25f) * 0.56f);
             }
             sum_l += m->rev_last_l * m->rev_mix_sm;
             sum_r += m->rev_last_r * m->rev_mix_sm;
+        }
+
+        /* RUL-MIX-002: Strict mono enforcement below 140 Hz (M/S side high-pass) */
+        {
+            float mid_s  = 0.5f * (sum_l + sum_r);
+            float side_s = mna_onepole_hp(&m->sub_mono_hp, 0.5f * (sum_l - sum_r));
+            sum_l = mid_s + side_s;
+            sum_r = mid_s - side_s;
         }
 
         /* Master Bus Glue + Brickwall Limiter */
@@ -283,8 +317,8 @@ void mna_mixer_fx_process(mna_mixer_fx_t *m,
         if (m->comp_env > 0.65f) {
             glue_g = mna_clampf(1.0f - (m->comp_env - 0.65f) * 0.52f, 0.55f, 1.0f);
         }
-        sum_l = mna_sanitize(mna_soft_clip(sum_l * glue_g * 0.74f * mg));
-        sum_r = mna_sanitize(mna_soft_clip(sum_r * glue_g * 0.74f * mg));
+        sum_l = mna_sanitize(mna_soft_clip(sum_l * glue_g * 0.94f * mg));
+        sum_r = mna_sanitize(mna_soft_clip(sum_r * glue_g * 0.94f * mg));
         sum_l = mna_clampf(sum_l, -0.985f, 0.985f);
         sum_r = mna_clampf(sum_r, -0.985f, 0.985f);
 

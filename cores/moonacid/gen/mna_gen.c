@@ -1,7 +1,11 @@
-/* MOONACID v2.0 — Live Acid Harmony Analyzer, CAOS Generator & Authentic 16-Bar Acid DJ AUTO-MIX
+/* MOONACID v2.1 — Research-Backed Acid Harmony Analyzer, Expanded TB-303 Motif Generator & 32-Bar Acid Auto-Mix
  * Styles: ACID HOUSE (126), TECHNO 909 (134), DETROIT (128), RAVE 92 (140), ELECTRO 808 (124), HYPNO MIN (130)
- * Acid Melodic DNA: 3-5 anchor notes with +12 octave jumps, off-beat accents, ~60ms slides,
- * call-and-response between ACID A & ACID B, polymetric Acid lengths, live harmony lock! */
+ * Implements Primata Musicology Rules:
+ * - RUL-ACID-001: 55-80% density (mandatory rests), 20-35% octave jumps, max 3 consecutive accents (C13 guard)
+ * - RUL-ACID-002 / R-ACID-slide: slides only between adjacent active steps (zero dangling rest slides)
+ * - R-ACID-dual_lines: ACID B answers ACID A's rests in upper octave with anti-b9 protection
+ * - R-ACID-cycle: polymetric 12-step cycles & 4-bar thematic development (A -> A' -> B -> Turnaround)
+ * - 32-bar / 4-archetype Acid Club Auto-Mix with smooth manual fader recovery */
 #include "mna/gen.h"
 #include "mna/voices.h"
 #include "mna_dsp_math.h"
@@ -21,12 +25,12 @@ static const char *k_style_names[MNA_STYLE_COUNT] = {
 
 /* Pitch-class bitmasks (bit 0 = root .. bit 11 = maj7) */
 static const uint16_t k_scale_masks[MNA_SCALE_COUNT] = {
-    0x0AD5u, /* MINOR:    0, 2, 3, 5, 7, 8, 10 */
-    0x05ADu, /* PHRYGIAN: 0, 1, 3, 5, 7, 8, 10 */
-    0x0AD5u ^ (1u << 8) ^ (1u << 9), /* DORIAN: 0, 2, 3, 5, 7, 9, 10 */
-    0x0AB5u, /* MAJOR:    0, 2, 4, 5, 7, 9, 11 */
-    0x04A9u, /* PENTA:    0, 3, 5, 7, 10 */
-    0x05B3u  /* HIJAZ:    0, 1, 4, 5, 7, 8, 10 */
+    0x0AD5u,                         /* MINOR:    0, 2, 3, 5, 7, 8, 10 */
+    0x05ADu,                         /* PHRYGIAN: 0, 1, 3, 5, 7, 8, 10 */
+    0x0AD5u ^ (1u << 8) ^ (1u << 9), /* DORIAN:   0, 2, 3, 5, 7, 9, 10 */
+    0x0AB5u,                         /* MAJOR:    0, 2, 4, 5, 7, 9, 11 */
+    0x04A9u,                         /* PENTA:    0, 3, 5, 7, 10 */
+    0x05B3u                          /* HIJAZ:    0, 1, 4, 5, 7, 8, 10 */
 };
 
 static const uint8_t k_scale_lens[MNA_SCALE_COUNT] = { 7u, 7u, 7u, 7u, 5u, 7u };
@@ -37,6 +41,45 @@ static const uint8_t k_scale_deg[MNA_SCALE_COUNT][7] = {
     { 0, 2, 4, 5, 7, 9, 11 },
     { 0, 3, 5, 7, 10, 0, 0 },
     { 0, 1, 4, 5, 7, 8, 10 }
+};
+
+/* Modal/Pedal Acid progressions per style (8 curated progressions x 6 styles) */
+typedef struct {
+    int8_t  roots[4];
+    uint8_t qual[4]; /* 0=min, 1=maj, 2=dom, 3=sus */
+} mna_prog_t;
+
+static const mna_prog_t k_acid_progs[MNA_STYLE_COUNT][8] = {
+    /* ACID HOUSE: Chicago Dorian/Minor vamps & classic i-bVII-bVI */
+    { { { 0,  0,  0,  0 }, { 0, 0, 0, 0 } }, { { 0,  0, 10, 10 }, { 0, 0, 1, 1 } },
+      { { 0,  5,  0, 10 }, { 0, 0, 0, 1 } }, { { 0, 10,  8, 10 }, { 0, 1, 1, 1 } },
+      { { 0,  0,  3,  5 }, { 0, 0, 1, 0 } }, { { 0,  7,  5,  0 }, { 0, 0, 0, 0 } },
+      { { 0,  0,  5,  7 }, { 0, 0, 0, 0 } }, { { 0, 10,  5,  7 }, { 0, 1, 0, 0 } } },
+    /* TECHNO 909: Static pedal & dark Phrygian bII tension */
+    { { { 0,  0,  0,  0 }, { 0, 0, 0, 0 } }, { { 0,  0,  0,  1 }, { 0, 0, 0, 1 } },
+      { { 0,  0, 10,  0 }, { 0, 0, 0, 0 } }, { { 0,  0,  7,  0 }, { 0, 0, 0, 0 } },
+      { { 0,  1,  0,  1 }, { 0, 1, 0, 1 } }, { { 0,  0,  8,  7 }, { 0, 0, 1, 0 } },
+      { { 0,  0,  5,  0 }, { 0, 0, 3, 0 } }, { { 0, 10,  0,  1 }, { 0, 0, 0, 1 } } },
+    /* DETROIT: Expressive parallel minor 7th/9th & Dorian lifts */
+    { { { 0,  2,  5,  0 }, { 0, 0, 0, 0 } }, { { 0,  5,  3, 10 }, { 0, 0, 1, 1 } },
+      { { 0,  7,  5,  3 }, { 0, 0, 0, 1 } }, { { 0, 10,  5,  7 }, { 0, 1, 0, 0 } },
+      { { 0,  3,  8,  7 }, { 0, 1, 1, 0 } }, { { 0,  5,  7,  5 }, { 0, 0, 0, 0 } },
+      { { 0,  2,  3,  5 }, { 0, 0, 1, 0 } }, { { 0,  8,  5, 10 }, { 0, 1, 0, 1 } } },
+    /* RAVE 92: Uplifting warehouse minor & anthem stabs */
+    { { { 0,  8, 10,  0 }, { 0, 1, 1, 0 } }, { { 0,  3, 10,  5 }, { 0, 1, 1, 0 } },
+      { { 0,  8,  3, 10 }, { 0, 1, 1, 1 } }, { { 0,  0,  8, 10 }, { 0, 0, 1, 1 } },
+      { { 0,  5,  8, 10 }, { 0, 0, 1, 1 } }, { { 0, 10,  8,  7 }, { 0, 1, 1, 2 } },
+      { { 0,  0,  3, 10 }, { 0, 0, 1, 1 } }, { { 0,  7,  8, 10 }, { 0, 0, 1, 1 } } },
+    /* ELECTRO 808: Sci-fi minor, Phrygian & Hijaz electro funk */
+    { { { 0,  0,  1,  0 }, { 0, 0, 1, 0 } }, { { 0, 10,  0,  7 }, { 0, 1, 0, 2 } },
+      { { 0,  5,  1,  0 }, { 0, 0, 1, 0 } }, { { 0,  0,  8,  7 }, { 0, 0, 1, 2 } },
+      { { 0,  3,  5,  7 }, { 0, 1, 0, 2 } }, { { 0,  1,  8,  7 }, { 0, 1, 1, 2 } },
+      { { 0,  0, 10,  8 }, { 0, 0, 1, 1 } }, { { 0,  7,  5,  1 }, { 0, 2, 0, 1 } } },
+    /* HYPNO MIN: Pure hypnotic pedal & subtle quartal shifts */
+    { { { 0,  0,  0,  0 }, { 0, 0, 0, 0 } }, { { 0,  0,  0, 10 }, { 0, 0, 0, 3 } },
+      { { 0,  0,  5,  0 }, { 0, 0, 3, 0 } }, { { 0,  0,  1,  0 }, { 0, 0, 0, 0 } },
+      { { 0,  0,  7,  0 }, { 0, 0, 3, 0 } }, { { 0,  0,  0,  5 }, { 0, 0, 0, 0 } },
+      { { 0, 10,  0,  0 }, { 0, 3, 0, 0 } }, { { 0,  0,  3,  0 }, { 0, 0, 0, 0 } } }
 };
 
 const char *mna_note_name_pc(uint8_t pc)    { return k_note_pc[pc % 12u]; }
@@ -62,6 +105,25 @@ uint8_t mna_quantize_to_scale(uint8_t midi_note, uint8_t root_pc, uint8_t scale)
     return midi_note;
 }
 
+/* Anti-b9 guard against bar chord root/3rd/5th */
+static uint8_t guard_anti_b9(uint8_t hi_note, uint8_t bar_root, uint8_t qual, uint8_t key_root, uint8_t scale)
+{
+    if (hi_note == 0u) return 0u;
+    uint8_t pcs[3];
+    pcs[0] = bar_root % 12u;
+    pcs[1] = (uint8_t)((bar_root + ((qual == 1u || qual == 2u) ? 4u : ((qual == 3u) ? 2u : 3u))) % 12u);
+    pcs[2] = (uint8_t)((bar_root + 7u) % 12u);
+    uint8_t hpc = (uint8_t)(hi_note % 12u);
+    for (int i = 0; i < 3; ++i) {
+        if (((hpc + 12u - pcs[i]) % 12u) == 1u) {
+            uint8_t alt = mna_quantize_to_scale((uint8_t)(hi_note + 1u), key_root, scale);
+            if ((alt % 12u) != ((pcs[i] + 1u) % 12u)) return alt;
+            return mna_quantize_to_scale((uint8_t)(hi_note - 1u), key_root, scale);
+        }
+    }
+    return hi_note;
+}
+
 static bool euclid_hit(uint8_t step, uint8_t k, uint8_t n, uint8_t rot)
 {
     if (n == 0u || k == 0u) return false;
@@ -70,6 +132,35 @@ static bool euclid_hit(uint8_t step, uint8_t k, uint8_t n, uint8_t rot)
     uint32_t a = ((uint32_t)s * (uint32_t)k) / (uint32_t)n;
     uint32_t b = ((uint32_t)(s + 1u) * (uint32_t)k) / (uint32_t)n;
     return b > a;
+}
+
+/* Enforce TB-303 circuit rules:
+ * 1) Never more than 3 consecutive accents (C13 headroom protection, RUL-ACID-001)
+ * 2) Slide flag only active when the NEXT step is also gated (R-ACID-slide) */
+static void sanitize_acid_line(mna_mel_step_t *steps, uint8_t len)
+{
+    uint8_t consec_acc = 0u;
+    for (uint8_t s = 0u; s < len; ++s) {
+        if (steps[s].flags & MNA_STEP_GATE) {
+            if (steps[s].flags & MNA_STEP_ACCENT) {
+                if (++consec_acc > 3u) {
+                    steps[s].flags &= (uint8_t)~MNA_STEP_ACCENT;
+                    steps[s].vel = 96u;
+                    consec_acc = 0u;
+                }
+            } else {
+                consec_acc = 0u;
+            }
+            uint8_t next = (uint8_t)((s + 1u) % len);
+            if ((steps[s].flags & MNA_STEP_SLIDE) && !(steps[next].flags & MNA_STEP_GATE)) {
+                steps[s].flags &= (uint8_t)~MNA_STEP_SLIDE;
+                steps[s].gate_len = 1u;
+            }
+        } else {
+            consec_acc = 0u;
+            steps[s].flags = 0u;
+        }
+    }
 }
 
 /* ==================== LIVE ACID HARMONY ANALYZER ==================== */
@@ -135,7 +226,7 @@ void mna_analyze_harmony(const mna_project_t *proj, mna_harmony_ctx_t *out_ctx)
     }
 
     int32_t best_score = -1000000;
-    uint8_t best_root = proj->root_pc % 12u;
+    uint8_t best_root  = proj->root_pc % 12u;
     uint8_t best_scale = proj->scale % MNA_SCALE_COUNT;
 
     for (uint8_t r = 0u; r < 12u; ++r) {
@@ -157,7 +248,7 @@ void mna_analyze_harmony(const mna_project_t *proj, mna_harmony_ctx_t *out_ctx)
             }
             if (score > best_score) {
                 best_score = score;
-                best_root = r;
+                best_root  = r;
                 best_scale = sc_id;
             }
         }
@@ -183,88 +274,93 @@ void mna_analyze_harmony(const mna_project_t *proj, mna_harmony_ctx_t *out_ctx)
     }
 }
 
-/* ==================== ACID PATTERN GENERATORS PER TRACK ==================== */
+/* ==================== EXPANDED ACID PATTERN GENERATORS ==================== */
 
 static void build_drums_pattern(mna_scene_t *sc, mna_style_t style, uint8_t chaos, uint32_t *rng)
 {
     memset(sc->drums, 0, sizeof(sc->drums));
     float c = (float)chaos * 0.01f;
+    uint8_t drum_var   = (uint8_t)(mna_rng_next(rng) % 3u);
     uint8_t euclid_k   = (uint8_t)(5u + (mna_rng_next(rng) % 5u));
     uint8_t euclid_rot = (uint8_t)(mna_rng_next(rng) % 8u);
 
     for (uint8_t s = 0u; s < MNA_MAX_STEPS; ++s) {
         uint8_t p   = s & 15u;
         uint8_t bar = (uint8_t)((s / 16u) & 3u);
-        uint8_t mask = 0u;
-        uint8_t acc  = 0u;
-        uint8_t vel  = 100u;
+        uint8_t mask  = 0u;
+        uint8_t acc   = 0u;
+        uint8_t vel   = 98u;
+        int8_t  micro = 0;
 
         switch (style) {
         case MNA_STYLE_ACID_HOUSE:
-            /* Iconic Chicago Acid House: 4x4 kick, clap 5/13, offbeat open hat, groovy CH */
+            /* Chicago Acid House: 4x4 kick, crisp clap 5/13, offbeat OH, subtle swung hats */
             if ((p & 3u) == 0u) { mask |= MNA_DRUM_BIT_KICK; if (p == 0u) acc |= MNA_DRUM_BIT_KICK; }
-            if (p == 4u || p == 12u) { mask |= MNA_DRUM_BIT_CLAP; acc |= MNA_DRUM_BIT_CLAP; }
-            if ((p & 3u) == 2u) { mask |= MNA_DRUM_BIT_OH; acc |= MNA_DRUM_BIT_OH; }
-            else if ((p & 1u) == 1u && mna_rng_unif(rng) < 0.55f + 0.30f * c) mask |= MNA_DRUM_BIT_CH;
-            if (p == 14u && (bar & 1u)) mask |= MNA_DRUM_BIT_SNARE;
+            if (p == 4u || p == 12u) { mask |= MNA_DRUM_BIT_CLAP; acc |= MNA_DRUM_BIT_CLAP; micro = 2; }
+            if ((p & 3u) == 2u) { mask |= MNA_DRUM_BIT_OH; acc |= MNA_DRUM_BIT_OH; micro = 2; }
+            else if (drum_var == 0u && (p & 1u) == 1u && mna_rng_unif(rng) < 0.50f + 0.30f * c) { mask |= MNA_DRUM_BIT_CH; vel = 72u; }
+            else if (drum_var == 1u && (p == 3u || p == 7u || p == 11u || p == 15u)) { mask |= MNA_DRUM_BIT_CH; vel = 78u; }
+            else if (drum_var == 2u && ((p & 1u) == 0u)) { mask |= MNA_DRUM_BIT_CH; vel = 74u; }
+            if (p == 14u && (bar & 1u)) { mask |= MNA_DRUM_BIT_SNARE; vel = 80u; }
             break;
 
         case MNA_STYLE_TECHNO_909:
-            /* Driving 909 Club Techno: relentless 4x4, crisp 909 offbeat OH + 16th ride shimmer */
+            /* Driving 909 Club Techno: relentless 4x4 + polymetric 13-step hat/perc accent (no harsh ride spam!) */
             if ((p & 3u) == 0u) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
-            if (p == 4u || p == 12u) { mask |= (MNA_DRUM_BIT_CLAP | MNA_DRUM_BIT_SNARE); acc |= MNA_DRUM_BIT_CLAP; }
+            if (drum_var != 2u && (p == 4u || p == 12u)) { mask |= MNA_DRUM_BIT_CLAP; acc |= MNA_DRUM_BIT_CLAP; }
+            if (drum_var == 1u && (p == 4u || p == 12u)) { mask |= MNA_DRUM_BIT_SNARE; }
             if ((p & 3u) == 2u) { mask |= MNA_DRUM_BIT_OH; acc |= MNA_DRUM_BIT_OH; }
-            else mask |= MNA_DRUM_BIT_CH;
-            if ((p & 1u) == 0u) mask |= MNA_DRUM_BIT_RIDE;
+            else if (euclid_hit(s % 13u, 5u, 13u, euclid_rot) || (p & 1u) == 1u) { mask |= MNA_DRUM_BIT_CH; vel = 74u; }
+            if (drum_var == 0u && (p == 2u || p == 10u) && (bar & 1u)) { mask |= MNA_DRUM_BIT_RIDE; vel = 68u; }
             break;
 
         case MNA_STYLE_DETROIT:
-            /* Detroit Techno: 4x4 kick + syncopated snare/clap + driving ride */
+            /* Detroit Techno: 4x4 kick, syncopated ghost snares, clean driving ride */
             if ((p & 3u) == 0u) { mask |= MNA_DRUM_BIT_KICK; }
-            if (p == 4u || p == 12u) mask |= MNA_DRUM_BIT_CLAP;
-            if ((p == 7u || p == 14u) && mna_rng_unif(rng) < 0.45f + 0.35f * c) { mask |= MNA_DRUM_BIT_SNARE; vel = 72u; }
-            if ((p & 3u) == 2u) mask |= MNA_DRUM_BIT_OH;
-            if ((p & 1u) == 0u) mask |= MNA_DRUM_BIT_CH;
-            if ((p & 3u) == 2u && (bar & 1u)) mask |= MNA_DRUM_BIT_RIDE;
+            if (p == 4u || p == 12u) { mask |= MNA_DRUM_BIT_CLAP; micro = 1; }
+            if ((p == 7u || p == 14u) && mna_rng_unif(rng) < 0.45f + 0.35f * c) { mask |= MNA_DRUM_BIT_SNARE; vel = 70u; }
+            if ((p & 3u) == 2u) { mask |= MNA_DRUM_BIT_OH; vel = 86u; }
+            if ((p & 1u) == 0u) { mask |= MNA_DRUM_BIT_CH; vel = 72u; }
+            if (drum_var != 2u && (p == 2u || p == 6u || p == 10u || p == 14u) && (bar & 1u)) { mask |= MNA_DRUM_BIT_RIDE; vel = 66u; }
             break;
 
         case MNA_STYLE_RAVE_92:
-            /* 92 Warehouse Rave: hard 4x4 + breakbeat snare pickups + busy hats */
-            if ((p & 3u) == 0u || (p == 14u && mna_rng_unif(rng) < 0.45f + 0.35f * c)) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
+            /* 92 Warehouse Rave: hard 4x4 + breakbeat snare pickups + energetic hats */
+            if ((p & 3u) == 0u || (drum_var != 0u && p == 14u && (bar & 1u))) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
             if (p == 4u || p == 12u || (p == 10u && (bar & 1u))) { mask |= MNA_DRUM_BIT_SNARE; acc |= MNA_DRUM_BIT_SNARE; }
             if (p == 4u || p == 12u) mask |= MNA_DRUM_BIT_CLAP;
-            if ((p & 3u) == 2u) mask |= MNA_DRUM_BIT_OH;
-            else mask |= MNA_DRUM_BIT_CH;
+            if ((p & 3u) == 2u) { mask |= MNA_DRUM_BIT_OH; acc |= MNA_DRUM_BIT_OH; }
+            else { mask |= MNA_DRUM_BIT_CH; vel = 78u; }
             break;
 
         case MNA_STYLE_ELECTRO_808:
-            /* Syncopated 808 Electro: broken kick (1, 7, 11), crisp snare 5/13, 808 cowbell! */
-            if (p == 0u || p == 6u || p == 10u) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
+            /* Syncopated 808 Electro: broken kick (0, 6, 10 or 0, 3, 10), crisp snare 4/12, electro hats */
+            if (drum_var == 0u && (p == 0u || p == 6u || p == 10u)) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
+            else if (drum_var == 1u && (p == 0u || p == 3u || p == 10u)) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
+            else if (drum_var == 2u && (p == 0u || p == 6u || p == 12u || (p == 14u && (bar & 1u)))) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
             if (p == 4u || p == 12u) { mask |= (MNA_DRUM_BIT_SNARE | MNA_DRUM_BIT_CLAP); acc |= MNA_DRUM_BIT_SNARE; }
             mask |= MNA_DRUM_BIT_CH;
-            if (p == 14u) { mask &= (uint8_t)~MNA_DRUM_BIT_CH; mask |= MNA_DRUM_BIT_OH; }
-            if (p == 2u || p == 7u || p == 11u || p == 15u) {
-                if (mna_rng_unif(rng) < 0.55f + 0.30f * c) mask |= MNA_DRUM_BIT_RIDE; /* 808 cowbell */
+            vel = ((p & 1u) == 0u) ? 94u : 68u;
+            if (p == 14u) { mask &= (uint8_t)~MNA_DRUM_BIT_CH; mask |= MNA_DRUM_BIT_OH; vel = 88u; }
+            if ((p == 2u || p == 7u || p == 11u) && mna_rng_unif(rng) < 0.40f + 0.25f * c) {
+                mask |= MNA_DRUM_BIT_RIDE; vel = 66u; /* Tasteful 808 cowbell, never irritating */
             }
             break;
 
         default: /* MNA_STYLE_HYPNO_MIN */
             if ((p & 3u) == 0u) { mask |= MNA_DRUM_BIT_KICK; acc |= MNA_DRUM_BIT_KICK; }
-            if (p == 4u || p == 12u) { if (mna_rng_unif(rng) < 0.70f) mask |= MNA_DRUM_BIT_CLAP; }
-            if ((p & 3u) == 2u) mask |= MNA_DRUM_BIT_CH;
-            if (euclid_hit(p, euclid_k, 16u, euclid_rot)) mask |= MNA_DRUM_BIT_CH;
-            if (p == 10u && (bar == 1u || bar == 3u)) mask |= MNA_DRUM_BIT_OH;
+            if (p == 4u || p == 12u) { if (mna_rng_unif(rng) < 0.72f) { mask |= MNA_DRUM_BIT_CLAP; vel = 84u; } }
+            if ((p & 3u) == 2u) { mask |= MNA_DRUM_BIT_CH; vel = 82u; }
+            if (euclid_hit(s % 13u, euclid_k, 13u, euclid_rot)) { mask |= MNA_DRUM_BIT_CH; vel = 70u; }
+            if (p == 10u && (bar == 1u || bar == 3u)) { mask |= MNA_DRUM_BIT_OH; vel = 76u; }
             break;
         }
 
         if (c > 0.15f) {
-            if ((p == 14u || p == 15u) && bar == 3u && mna_rng_unif(rng) < c * 0.65f) {
+            if ((p == 14u || p == 15u) && bar == 3u && mna_rng_unif(rng) < c * 0.60f) {
                 mask |= MNA_DRUM_BIT_SNARE;
             }
-            if (c > 0.55f && euclid_hit(p, euclid_k, 16u, euclid_rot) && mna_rng_unif(rng) < (c - 0.45f) * 0.30f) {
-                mask |= MNA_DRUM_BIT_RIDE;
-            }
-            int dv = (int)(mna_rng_gauss_approx(rng) * (5.0f + 14.0f * c));
+            int dv = (int)(mna_rng_gauss_approx(rng) * (5.0f + 12.0f * c));
             int nv = (int)vel + dv;
             vel = (uint8_t)(nv < 48 ? 48 : (nv > 125 ? 125 : nv));
         }
@@ -272,18 +368,36 @@ static void build_drums_pattern(mna_scene_t *sc, mna_style_t style, uint8_t chao
         sc->drums[s].mask        = mask;
         sc->drums[s].vel         = vel;
         sc->drums[s].accent_mask = acc;
-        sc->drums[s].micro       = 0;
+        sc->drums[s].micro       = micro;
+    }
+
+    /* Bar-4 Turnaround Fill (4 curated club fills) */
+    uint8_t ft = (uint8_t)(mna_rng_next(rng) % 4u);
+    if (ft == 0u) {
+        sc->drums[61].mask |= MNA_DRUM_BIT_SNARE; sc->drums[61].vel = 74u;
+        sc->drums[62].mask |= MNA_DRUM_BIT_SNARE; sc->drums[62].vel = 96u;
+        sc->drums[63].mask |= (MNA_DRUM_BIT_SNARE | MNA_DRUM_BIT_CLAP); sc->drums[63].vel = 116u;
+    } else if (ft == 1u) {
+        sc->drums[60].mask &= (uint8_t)~MNA_DRUM_BIT_KICK; /* 1-beat kick dropout before bar 1 slam! */
+        sc->drums[62].mask |= MNA_DRUM_BIT_CLAP; sc->drums[62].vel = 104u;
+        sc->drums[63].mask |= MNA_DRUM_BIT_OH;   sc->drums[63].vel = 92u;
+    } else if (ft == 2u) {
+        sc->drums[62].mask |= MNA_DRUM_BIT_KICK; sc->drums[62].vel = 100u;
+        sc->drums[63].mask |= MNA_DRUM_BIT_SNARE; sc->drums[63].vel = 110u;
+    } else {
+        sc->drums[61].mask |= MNA_DRUM_BIT_CH; sc->drums[61].vel = 76u;
+        sc->drums[62].mask |= MNA_DRUM_BIT_OH; sc->drums[62].vel = 96u;
+        sc->drums[63].mask |= MNA_DRUM_BIT_CLAP; sc->drums[63].vel = 112u;
     }
 }
 
-/* Build 3-5 anchor notes in the detected Acid scale for hypnotic, unforgettable 303-style riffs */
+/* Build 4-5 anchor scale tones for authentic 303 Acid lines */
 static void pick_acid_anchors(uint8_t root_pc, uint8_t scale, uint8_t base_oct, uint8_t out_anchors[5], uint8_t *out_cnt, uint32_t *rng)
 {
     uint8_t slen = k_scale_lens[scale % MNA_SCALE_COUNT];
-    uint8_t cnt = (uint8_t)(3u + (mna_rng_next(rng) % 3u)); /* 3, 4, or 5 anchor notes */
+    uint8_t cnt  = (uint8_t)(3u + (mna_rng_next(rng) % 3u)); /* 3, 4, or 5 anchor notes */
     uint8_t base = (uint8_t)(base_oct + (root_pc % 12u));
-    out_anchors[0] = base; /* Always root */
-    /* Classic acid intervals: minor 3rd/b2, 5th, b7, octave */
+    out_anchors[0] = base;
     out_anchors[1] = (uint8_t)(base + k_scale_deg[scale % MNA_SCALE_COUNT][(1u + (mna_rng_next(rng) % 2u)) % slen]);
     out_anchors[2] = (uint8_t)(base + k_scale_deg[scale % MNA_SCALE_COUNT][(slen > 4u ? 4u : 3u) % slen]);
     out_anchors[3] = (uint8_t)(base + k_scale_deg[scale % MNA_SCALE_COUNT][(slen - 1u) % slen]);
@@ -298,69 +412,102 @@ static void build_acid_a_pattern(mna_scene_t *sc, const mna_harmony_ctx_t *h, mn
 
     uint8_t anchors[5];
     uint8_t n_anc = 4u;
-    pick_acid_anchors(h->root_pc, h->scale, 36u, anchors, &n_anc, rng); /* C2..B2 primary acid register */
+    pick_acid_anchors(h->root_pc, h->scale, 36u, anchors, &n_anc, rng); /* C2..B2 */
 
-    /* 4 distinct 303 Acid motif archetypes:
-     * 0=Classic Syncopated Squelch, 1=Pedal-Tone Octave Bounce, 2=Ascending Acid Climb, 3=Hypnotic 3-over-4 Polyrhythm */
-    uint8_t arch = (uint8_t)(mna_rng_next(rng) % 4u);
+    /* 8 Distinct TB-303 Motif Archetypes (doubled repertoire from research EX-ACID-*) */
+    uint8_t arch = (uint8_t)(mna_rng_next(rng) % 8u);
     mna_mel_step_t motif[16];
     memset(motif, 0, sizeof(motif));
 
-    float dens = (style == MNA_STYLE_HYPNO_MIN) ? 0.56f : ((style == MNA_STYLE_RAVE_92) ? 0.80f : 0.72f);
-    dens = mna_clampf(dens + (c - 0.35f) * 0.25f, 0.45f, 0.92f);
+    /* RUL-ACID-001: 55-80% active density (mandatory rests for funk/bounce!) */
+    float dens = (style == MNA_STYLE_HYPNO_MIN) ? 0.58f : ((style == MNA_STYLE_RAVE_92) ? 0.78f : 0.68f);
+    dens = mna_clampf(dens + (c - 0.35f) * 0.22f, 0.52f, 0.82f);
+
+    /* Curated rhythmic masks for archetypes 4..7 */
+    static const uint16_t k_acid_masks[4] = {
+        0xD55Du, /* Phrygian crawl: 0,2,3,4,6,8,10,12,14,15 */
+        0xAD6Du, /* Broken 7th arp: 0,2,3,5,6,8,10,11,13,15 */
+        0xB6B5u, /* Offbeat slide hook: 0,2,4,5,7,9,10,12,13,15 */
+        0x9249u  /* 3-over-4 hypnotic cycle: 0,3,6,9,12,15 */
+    };
 
     for (uint8_t p = 0u; p < 16u; ++p) {
         bool place = false;
-        if (arch == 1u)      place = (p == 0u || p == 2u || p == 3u || p == 6u || p == 8u || p == 10u || p == 14u || (mna_rng_unif(rng) < dens * 0.45f));
-        else if (arch == 2u) place = (p == 0u || (p % 2u == 0u && mna_rng_unif(rng) < dens + 0.15f) || mna_rng_unif(rng) < dens * 0.65f);
-        else if (arch == 3u) place = ((p % 3u) == 0u) || (p == 14u) || (mna_rng_unif(rng) < dens * 0.35f);
-        else                 place = (p == 0u || p == 3u || p == 6u || p == 10u) ? (mna_rng_unif(rng) < dens + 0.16f) : (mna_rng_unif(rng) < dens);
+        if (arch == 1u)      place = (p == 0u || p == 2u || p == 3u || p == 6u || p == 8u || p == 10u || p == 14u || (mna_rng_unif(rng) < dens * 0.35f));
+        else if (arch == 2u) place = (p == 0u || ((p & 1u) == 0u && mna_rng_unif(rng) < dens + 0.12f) || mna_rng_unif(rng) < dens * 0.55f);
+        else if (arch == 3u) place = ((p % 3u) == 0u) || (p == 14u) || (mna_rng_unif(rng) < dens * 0.30f);
+        else if (arch >= 4u) place = ((k_acid_masks[arch - 4u] & (1u << p)) != 0u) && (p == 0u || mna_rng_unif(rng) < (0.78f + 0.18f * c));
+        else                 place = (p == 0u || p == 3u || p == 6u || p == 10u) ? (mna_rng_unif(rng) < dens + 0.14f) : (mna_rng_unif(rng) < dens);
+
+        /* In Acid House, leave subtle space on beat 2/4 kicks if arch==6 for bouncy offbeat feel */
+        if (style == MNA_STYLE_ACID_HOUSE && arch == 6u && (p == 4u || p == 12u)) place = false;
         if (p == 0u) place = true;
         if (!place) continue;
 
         uint8_t note = anchors[0];
         if (arch == 1u) {
-            /* Pedal root on strong beats, octave/5th bounce on offbeats */
             note = ((p & 3u) == 0u) ? anchors[0] : ((p & 1u) ? (uint8_t)(anchors[0] + 12u) : anchors[1u + (mna_rng_next(rng) % (n_anc - 1u))]);
         } else if (arch == 2u) {
-            /* Ascending acid staircase across the bar */
             note = anchors[(p / 3u) % n_anc];
-            if (p >= 10u && mna_rng_unif(rng) < 0.55f) note = (uint8_t)(note + 12u);
-        } else if (arch == 3u) {
-            /* 3-step hypnotic cycling motif */
+            if (p >= 10u && mna_rng_unif(rng) < 0.52f) note = (uint8_t)(note + 12u);
+        } else if (arch == 3u || arch == 7u) {
             note = anchors[(p / 3u) % 3u];
-            if ((p % 3u) == 0u && p > 0u && mna_rng_unif(rng) < 0.45f) note = (uint8_t)(note + 12u);
+            if ((p % 3u) == 0u && p > 0u && mna_rng_unif(rng) < 0.42f) note = (uint8_t)(note + 12u);
+        } else if (arch == 4u) {
+            /* Phrygian b2 / root tension crawl */
+            note = (p == 6u || p == 14u) ? (uint8_t)(anchors[0] + 1u) : anchors[(p >> 2) % n_anc];
+            note = mna_quantize_to_scale(note, h->root_pc, h->scale);
+        } else if (arch == 5u) {
+            /* Broken 7th chord acid sequence (root -> 3rd -> 5th -> b7 -> oct) */
+            note = anchors[p % n_anc];
+            if (p >= 8u && (p & 3u) == 2u) note = (uint8_t)(note + 12u);
         } else {
             note = (p == 0u || (p & 3u) == 0u) ? anchors[0] : anchors[mna_rng_next(rng) % n_anc];
-            if (p != 0u && ((p & 3u) == 2u || (p & 3u) == 3u) && mna_rng_unif(rng) < 0.24f + 0.22f * c) {
+            if (p != 0u && ((p & 3u) == 2u || (p & 3u) == 3u) && mna_rng_unif(rng) < 0.24f + 0.14f * c) {
                 note = (uint8_t)(note + 12u);
             }
         }
+
         bool is_offbeat = ((p & 3u) != 0u);
-        bool accent = (is_offbeat && mna_rng_unif(rng) < 0.36f + 0.34f * c) || (p == 0u && mna_rng_unif(rng) < 0.35f);
-        bool slide = (mna_rng_unif(rng) < 0.24f + 0.28f * c);
+        bool accent = (is_offbeat && mna_rng_unif(rng) < 0.28f + 0.22f * c) || (p == 0u && mna_rng_unif(rng) < 0.30f);
+        bool slide  = (mna_rng_unif(rng) < 0.20f + 0.22f * c);
 
         motif[p].note     = note;
-        motif[p].vel      = accent ? 122u : 94u;
+        motif[p].vel      = accent ? 120u : 94u;
         motif[p].flags    = (uint8_t)(MNA_STEP_GATE | (slide ? MNA_STEP_SLIDE : 0u) | (accent ? MNA_STEP_ACCENT : 0u));
         motif[p].gate_len = slide ? 2u : 1u;
     }
 
+    /* 4-Bar Thematic Development (A -> A' -> B (bar root retarget) -> Turnaround) */
     for (uint8_t bar = 0u; bar < 4u; ++bar) {
+        int8_t root_shift = (int8_t)(((int)h->bar_roots[bar] - (int)h->root_pc + 12) % 12);
+        if (root_shift > 6) root_shift = (int8_t)(root_shift - 12);
+
         for (uint8_t p = 0u; p < 16u; ++p) {
             uint8_t s = (uint8_t)(bar * 16u + p);
             sc->acid_a[s] = motif[p];
-            /* Subtle bar 2 & bar 4 turnaround variation (keeps hypnotic acid groove alive!) */
-            if (bar > 0u && p >= 12u && mna_rng_unif(rng) < 0.20f + 0.45f * c) {
+            if ((sc->acid_a[s].flags & MNA_STEP_GATE) && root_shift != 0) {
+                int nn = (int)sc->acid_a[s].note + (int)root_shift;
+                while (nn < 33) nn += 12;
+                while (nn > 60) nn -= 12;
+                sc->acid_a[s].note = mna_quantize_to_scale((uint8_t)nn, h->root_pc, h->scale);
+            }
+            /* Bar 2 answer: subtle accent/octave echo on steps 12..15 */
+            if (bar == 1u && p >= 12u && (sc->acid_a[s].flags & MNA_STEP_GATE) && mna_rng_unif(rng) < 0.25f + 0.35f * c) {
+                sc->acid_a[s].flags ^= MNA_STEP_ACCENT;
+            }
+            /* Bar 4 turnaround: climbing acid fill into Bar 1 */
+            if (bar == 3u && p >= 12u && mna_rng_unif(rng) < 0.30f + 0.40f * c) {
                 if (sc->acid_a[s].flags & MNA_STEP_GATE) {
                     uint8_t nn = anchors[mna_rng_next(rng) % n_anc];
-                    if (bar == 3u && mna_rng_unif(rng) < 0.5f) nn = (uint8_t)(nn + 12u);
-                    sc->acid_a[s].note = nn;
-                    if (mna_rng_unif(rng) < 0.45f) sc->acid_a[s].flags |= MNA_STEP_ACCENT;
+                    if (p >= 14u && mna_rng_unif(rng) < 0.55f) nn = (uint8_t)(nn + 12u);
+                    sc->acid_a[s].note = mna_quantize_to_scale(nn, h->root_pc, h->scale);
+                    if (p == 14u) sc->acid_a[s].flags |= MNA_STEP_SLIDE;
                 }
             }
         }
     }
+    sanitize_acid_line(sc->acid_a, MNA_MAX_STEPS);
 }
 
 static void build_acid_b_pattern(mna_scene_t *sc, const mna_harmony_ctx_t *h, mna_style_t style, uint8_t chaos, uint32_t *rng)
@@ -370,37 +517,57 @@ static void build_acid_b_pattern(mna_scene_t *sc, const mna_harmony_ctx_t *h, mn
 
     uint8_t anchors[5];
     uint8_t n_anc = 4u;
-    pick_acid_anchors(h->root_pc, h->scale, 48u, anchors, &n_anc, rng); /* One octave above ACID A */
+    pick_acid_anchors(h->root_pc, h->scale, 48u, anchors, &n_anc, rng); /* Upper Acid octave C3..B3 (R-ACID-dual_lines) */
 
-    /* Call-and-response: ACID B fills the rests & answers ACID A's accents! */
+    /* Generate a cohesive 1-bar counter-motif that strictly answers ACID A's rests! */
+    mna_mel_step_t bmotif[16];
+    memset(bmotif, 0, sizeof(bmotif));
+    for (uint8_t p = 0u; p < 16u; ++p) {
+        bool a_active = (sc->acid_a[p].flags & MNA_STEP_GATE) != 0u;
+        bool a_accent = (sc->acid_a[p].flags & MNA_STEP_ACCENT) != 0u;
+        float prob = !a_active ? (0.62f + 0.22f * c)
+                   : (a_accent ? (0.10f + 0.16f * c) : (0.20f + 0.24f * c));
+        if (p >= 8u) prob += 0.12f;
+        if (style == MNA_STYLE_HYPNO_MIN) prob *= 0.76f;
+        if (mna_rng_unif(rng) > prob) continue;
+
+        uint8_t note = anchors[mna_rng_next(rng) % n_anc];
+        if (mna_rng_unif(rng) < 0.22f + 0.18f * c) note = (uint8_t)(note + 12u);
+        note = guard_anti_b9(mna_quantize_to_scale(note, h->root_pc, h->scale), h->bar_roots[0], h->bar_qual[0], h->root_pc, h->scale);
+        while (note < 48u) note = (uint8_t)(note + 12u);
+        while (note > 72u) note = (uint8_t)(note - 12u);
+
+        bool accent = ((p & 3u) == 2u || (p & 3u) == 3u) && (mna_rng_unif(rng) < 0.30f + 0.28f * c);
+        bool slide  = (mna_rng_unif(rng) < 0.22f + 0.24f * c);
+
+        bmotif[p].note     = note;
+        bmotif[p].vel      = accent ? 114u : 86u;
+        bmotif[p].flags    = (uint8_t)(MNA_STEP_GATE | (slide ? MNA_STEP_SLIDE : 0u) | (accent ? MNA_STEP_ACCENT : 0u));
+        bmotif[p].gate_len = slide ? 2u : 1u;
+    }
+
     for (uint8_t bar = 0u; bar < 4u; ++bar) {
+        int8_t root_shift = (int8_t)(((int)h->bar_roots[bar] - (int)h->root_pc + 12) % 12);
+        if (root_shift > 6) root_shift = (int8_t)(root_shift - 12);
         for (uint8_t p = 0u; p < 16u; ++p) {
             uint8_t s = (uint8_t)(bar * 16u + p);
-            bool a_active = (sc->acid_a[s].flags & MNA_STEP_GATE) != 0u;
-            bool a_accent = (sc->acid_a[s].flags & MNA_STEP_ACCENT) != 0u;
-
-            /* Higher chance to answer when ACID A rests or in second half of bar (steps 8..15) */
-            float prob = !a_active ? (0.58f + 0.25f * c)
-                       : (a_accent ? (0.14f + 0.22f * c) : (0.28f + 0.30f * c));
-            if (p >= 8u) prob += 0.14f;
-            if (style == MNA_STYLE_HYPNO_MIN) prob *= 0.78f;
-
-            if (mna_rng_unif(rng) > prob) continue;
-
-            uint8_t note = anchors[mna_rng_next(rng) % n_anc];
-            if (mna_rng_unif(rng) < 0.22f + 0.22f * c) note = (uint8_t)(note + 12u);
-            note = mna_quantize_to_scale(note, h->root_pc, h->scale);
-            while (note > 74u) note = (uint8_t)(note - 12u);
-
-            bool accent = ((p & 3u) == 2u || (p & 3u) == 3u) && (mna_rng_unif(rng) < 0.32f + 0.32f * c);
-            bool slide  = (mna_rng_unif(rng) < 0.24f + 0.28f * c);
-
-            sc->acid_b[s].note     = note;
-            sc->acid_b[s].vel      = accent ? 116u : 88u;
-            sc->acid_b[s].flags    = (uint8_t)(MNA_STEP_GATE | (slide ? MNA_STEP_SLIDE : 0u) | (accent ? MNA_STEP_ACCENT : 0u));
-            sc->acid_b[s].gate_len = slide ? 2u : 1u;
+            sc->acid_b[s] = bmotif[p];
+            if ((sc->acid_b[s].flags & MNA_STEP_GATE) && root_shift != 0) {
+                int nn = (int)sc->acid_b[s].note + (int)root_shift;
+                while (nn < 48) nn += 12;
+                while (nn > 72) nn -= 12;
+                sc->acid_b[s].note = guard_anti_b9(mna_quantize_to_scale((uint8_t)nn, h->root_pc, h->scale),
+                                                   h->bar_roots[bar], h->bar_qual[bar], h->root_pc, h->scale);
+            }
+            if (bar == 2u && (sc->acid_b[s].flags & MNA_STEP_GATE) && p >= 8u && mna_rng_unif(rng) < 0.35f) {
+                /* Bar 3 motif sequence lift */
+                int nn = (int)sc->acid_b[s].note + 5;
+                if (nn > 74) nn -= 12;
+                sc->acid_b[s].note = mna_quantize_to_scale((uint8_t)nn, h->root_pc, h->scale);
+            }
         }
     }
+    sanitize_acid_line(sc->acid_b, MNA_MAX_STEPS);
 }
 
 static void build_rave_hi_pattern(mna_scene_t *sc, const mna_harmony_ctx_t *h, mna_style_t style, uint8_t chaos, uint32_t *rng)
@@ -408,67 +575,81 @@ static void build_rave_hi_pattern(mna_scene_t *sc, const mna_harmony_ctx_t *h, m
     memset(sc->rave_hi, 0, sizeof(sc->rave_hi));
     float c = (float)chaos * 0.01f;
     uint8_t slen = k_scale_lens[h->scale % MNA_SCALE_COUNT];
-    uint8_t arch = (uint8_t)(mna_rng_next(rng) % 4u);
+    uint8_t contour = (uint8_t)(mna_rng_next(rng) % 8u);
+    uint8_t rhy_id  = (uint8_t)(mna_rng_next(rng) % 12u);
+
+    /* 8 Club/Warehouse Melodic Contours (relative scale degrees) */
+    static const int8_t k_contours[8][6] = {
+        { 0, 2, 4, 2, 4, 0 }, /* Classic Rave Stab Hook */
+        { 0, 1, 2, 4, 3, 2 }, /* Detroit Ascending Arc */
+        { 4, 3, 2, 0, 2, 0 }, /* Warehouse Cascade */
+        { 0, 4, 3, 4, 2, 0 }, /* 5th Leap Answer */
+        { 0, 0, 2, 0, 4, 2 }, /* Hypnotic Pedal Ostinato */
+        { 2, 4, 5, 4, 2, 0 }, /* Electro Laser Arp */
+        { 0, 3, 2, 5, 4, 0 }, /* Minor 7th Broken Chord */
+        { 4, 2, 4, 6, 4, 2 }  /* High Tension Climax Hook */
+    };
+
+    /* 12 Curated Club Rhythmic Templates */
+    static const uint8_t k_rhy[12][6] = {
+        { 0u, 6u, 12u, 255u, 255u, 255u }, /* Classic Rave 92 Stab */
+        { 0u, 3u,  6u,  10u, 255u, 255u }, /* Chicago Acid House Stab */
+        { 2u, 8u, 14u, 255u, 255u, 255u }, /* Offbeat Dub Stab */
+        { 0u, 4u, 11u,  14u, 255u, 255u }, /* Syncopated Warehouse */
+        { 0u, 10u, 255u, 255u, 255u, 255u },/* Sparse Detroit Pad Hit */
+        { 3u, 9u, 15u, 255u, 255u, 255u }, /* Polymetric 3-over-4 Ping */
+        { 2u, 6u, 10u,  14u, 255u, 255u }, /* Driving Electro Offbeats */
+        { 0u, 3u,  6u,   9u,  12u, 255u }, /* Electro Laser Arp */
+        { 1u, 4u,  7u,  11u,  14u, 255u }, /* Syncopated Cyber Arp */
+        { 6u, 14u, 255u, 255u, 255u, 255u },/* Minimal Hypno Echo Hit */
+        { 0u, 2u,  6u,  10u,  14u, 255u }, /* Acid House Melodic Riff */
+        { 4u, 7u, 12u,  15u, 255u, 255u }  /* Call-and-Response Backbeat */
+    };
+
+    /* Bias rhythm bank toward style identity while allowing rich CAOS exploration */
+    if (c < 0.60f) {
+        if (style == MNA_STYLE_DETROIT)     rhy_id = (uint8_t)(4u + (mna_rng_next(rng) % 3u));
+        else if (style == MNA_STYLE_ELECTRO_808) rhy_id = (uint8_t)(6u + (mna_rng_next(rng) % 3u));
+        else if (style == MNA_STYLE_HYPNO_MIN)   rhy_id = (uint8_t)(5u + (mna_rng_next(rng) % 5u));
+        else if (style == MNA_STYLE_RAVE_92 || style == MNA_STYLE_ACID_HOUSE) rhy_id = (uint8_t)(mna_rng_next(rng) % 4u);
+    }
+
+    int8_t root_deg = (int8_t)(mna_rng_next(rng) % slen);
 
     for (uint8_t bar = 0u; bar < 4u; ++bar) {
         uint8_t broot = h->bar_roots[bar] % 12u;
-        uint8_t root_hi = (uint8_t)(60u + broot);
+        uint8_t bqual = h->bar_qual[bar];
+        bool answer_bar = (bar == 1u || bar == 3u);
+        int bar_shift = (bar == 2u) ? 2 : ((bar == 1u) ? 1 : 0);
 
-        for (uint8_t p = 0u; p < 16u; ++p) {
+        for (uint8_t i = 0u; i < 6u; ++i) {
+            uint8_t p = k_rhy[rhy_id][i];
+            if (p >= 16u) break;
+
+            float prob = (i == 0u) ? 0.90f : (0.62f + 0.25f * c);
+            if (style == MNA_STYLE_HYPNO_MIN && (bar & 1u) == 1u && i > 1u) prob *= 0.65f;
+            if (mna_rng_unif(rng) > prob) continue;
+
             uint8_t s = (uint8_t)(bar * 16u + p);
-            bool hit = false;
-            uint8_t glen = 3u;
-            uint8_t note = root_hi;
+            int idx = answer_bar ? (5 - (int)i) : (int)i;
+            int d = (int)root_deg + (int)k_contours[contour][idx] + bar_shift;
+            while (d < 0) d += (int)slen;
+            uint8_t iv = k_scale_deg[h->scale % MNA_SCALE_COUNT][(uint8_t)(d % (int)slen)];
+            uint8_t note = (uint8_t)(60u + ((broot + iv) % 12u));
 
-            if (style == MNA_STYLE_RAVE_92 || style == MNA_STYLE_ACID_HOUSE) {
-                if (arch == 0u)      hit = (p == 0u || p == 6u || (p == 12u && mna_rng_unif(rng) < 0.60f + 0.25f * c));
-                else if (arch == 1u) hit = (p == 0u || p == 3u || p == 6u || p == 10u);
-                else if (arch == 2u) hit = (p == 2u || p == 8u || p == 14u);
-                else                 hit = (p == 0u || p == 4u || p == 11u || p == 14u);
-                if (hit) {
-                    glen = (p == 0u) ? 4u : 2u;
-                    if (p == 6u || p == 10u) note = mna_quantize_to_scale((uint8_t)(root_hi + 7u), h->root_pc, h->scale);
-                    else if (p == 14u) note = (uint8_t)(root_hi + 12u);
-                }
-            } else if (style == MNA_STYLE_DETROIT) {
-                if (arch == 0u)      hit = ((p == 0u && (bar == 0u || bar == 2u)) || (p == 10u && mna_rng_unif(rng) < 0.45f + 0.35f * c));
-                else if (arch == 1u) hit = (p == 0u || (p == 6u && (bar & 1u)));
-                else if (arch == 2u) hit = (p == 2u || p == 10u) && ((bar & 1u) == 0u || c > 0.35f);
-                else                 hit = (p == 0u && bar == 0u) || (p == 8u && bar == 1u) || (p == 4u && bar == 2u) || (p == 12u && bar == 3u);
-                if (hit) {
-                    glen = (arch == 2u) ? 3u : 7u;
-                    if (bar == 2u || p == 10u) note = mna_quantize_to_scale((uint8_t)(root_hi + 5u), h->root_pc, h->scale);
-                    else if (bar == 3u) note = mna_quantize_to_scale((uint8_t)(root_hi + 7u), h->root_pc, h->scale);
-                }
-            } else if (style == MNA_STYLE_ELECTRO_808) {
-                bool slot = (arch == 0u) ? (p == 2u || p == 6u || p == 10u || p == 14u)
-                          : ((arch == 1u) ? (p == 0u || p == 3u || p == 6u || p == 9u || p == 12u)
-                          : ((arch == 2u) ? (p == 1u || p == 4u || p == 7u || p == 11u || p == 14u)
-                                          : (p == 0u || p == 4u || p == 8u || p == 12u)));
-                if (slot && mna_rng_unif(rng) < 0.55f + 0.35f * c) {
-                    hit = true;
-                    glen = 2u;
-                    uint8_t deg = (uint8_t)((p + bar + arch) % slen);
-                    note = (uint8_t)(72u + ((h->root_pc + k_scale_deg[h->scale % MNA_SCALE_COUNT][deg]) % 12u));
-                }
-            } else { /* TECHNO 909 / HYPNO MIN */
-                if (arch == 0u)      hit = ((p == 0u && (bar & 1u) == 0u) || (p == 10u && mna_rng_unif(rng) < 0.45f + 0.40f * c));
-                else if (arch == 1u) hit = (p == 3u || p == 9u || p == 15u) && (mna_rng_unif(rng) < 0.60f + 0.30f * c);
-                else if (arch == 2u) hit = (p == 6u || p == 14u);
-                else                 hit = (p == 0u || p == 12u) && ((bar & 1u) == 1u);
-                if (hit) {
-                    glen = (arch == 1u) ? 2u : 4u;
-                    if (p == 10u || p == 14u || p == 15u) note = (uint8_t)(root_hi + 12u);
-                    else if (p == 6u || p == 9u) note = mna_quantize_to_scale((uint8_t)(root_hi + 7u), h->root_pc, h->scale);
-                }
+            /* Cadential tonic/5th resolution on bar 4 */
+            if (bar == 3u && i >= 2u) {
+                note = (uint8_t)(60u + ((h->root_pc + ((mna_rng_next(rng) & 1u) ? 0u : 7u)) % 12u));
             }
+            note = guard_anti_b9(mna_quantize_to_scale(note, h->root_pc, h->scale), broot, bqual, h->root_pc, h->scale);
+            while (note < 60u) note = (uint8_t)(note + 12u);
+            while (note > 76u) note = (uint8_t)(note - 12u); /* Never shrill! */
 
-            if (hit) {
-                sc->rave_hi[s].note     = note;
-                sc->rave_hi[s].vel      = (uint8_t)(78u + (p == 0u ? 18u : 0u));
-                sc->rave_hi[s].flags    = MNA_STEP_GATE;
-                sc->rave_hi[s].gate_len = glen;
-            }
+            uint8_t glen = (style == MNA_STYLE_DETROIT && i == 0u) ? 5u : ((i == 0u) ? 3u : 2u);
+            sc->rave_hi[s].note     = note;
+            sc->rave_hi[s].vel      = (uint8_t)((i == 0u) ? 98u : (((i & 1u) == 0u) ? 84u : 70u));
+            sc->rave_hi[s].flags    = MNA_STEP_GATE;
+            sc->rave_hi[s].gate_len = glen;
         }
     }
 }
@@ -485,19 +666,18 @@ void mna_gen_full_track(mna_project_t *proj, uint32_t *rng)
     }
     mna_style_t st = (mna_style_t)(proj->style % MNA_STYLE_COUNT);
 
-    static const uint8_t k_acid_roots[8] = { 0u, 2u, 3u, 5u, 7u, 8u, 9u, 10u }; /* C, D, Eb, F, G, Ab, A, Bb */
+    static const uint8_t k_acid_roots[8] = { 0u, 2u, 3u, 5u, 7u, 8u, 9u, 10u };
     proj->root_pc = k_acid_roots[mna_rng_next(rng) % 8u];
 
     switch (st) {
-    case MNA_STYLE_ACID_HOUSE:  proj->scale = (c > 0.55f) ? MNA_SCALE_DORIAN : MNA_SCALE_MINOR; proj->bpm = 126u; proj->swing = 54u; break;
-    case MNA_STYLE_TECHNO_909:  proj->scale = (c > 0.45f) ? MNA_SCALE_PHRYGIAN : MNA_SCALE_MINOR; proj->bpm = 134u; proj->swing = 50u; break;
-    case MNA_STYLE_DETROIT:     proj->scale = MNA_SCALE_DORIAN; proj->bpm = 128u; proj->swing = 52u; break;
-    case MNA_STYLE_RAVE_92:     proj->scale = (c > 0.60f) ? MNA_SCALE_PENTA : MNA_SCALE_MINOR; proj->bpm = 140u; proj->swing = 51u; break;
-    case MNA_STYLE_ELECTRO_808: proj->scale = (c > 0.55f) ? MNA_SCALE_HIJAZ : MNA_SCALE_MINOR; proj->bpm = 124u; proj->swing = 53u; break;
-    default:                    proj->scale = MNA_SCALE_PHRYGIAN; proj->bpm = 130u; proj->swing = 50u; break;
+    case MNA_STYLE_ACID_HOUSE:  proj->scale = (c > 0.50f) ? MNA_SCALE_DORIAN : MNA_SCALE_MINOR; proj->bpm = (uint16_t)(122u + (mna_rng_next(rng) % 8u)); proj->swing = 54u; break;
+    case MNA_STYLE_TECHNO_909:  proj->scale = (c > 0.40f) ? MNA_SCALE_PHRYGIAN : MNA_SCALE_MINOR; proj->bpm = (uint16_t)(132u + (mna_rng_next(rng) % 10u)); proj->swing = 50u; break;
+    case MNA_STYLE_DETROIT:     proj->scale = MNA_SCALE_DORIAN; proj->bpm = (uint16_t)(126u + (mna_rng_next(rng) % 7u)); proj->swing = 52u; break;
+    case MNA_STYLE_RAVE_92:     proj->scale = (c > 0.55f) ? MNA_SCALE_PENTA : MNA_SCALE_MINOR; proj->bpm = (uint16_t)(136u + (mna_rng_next(rng) % 10u)); proj->swing = 51u; break;
+    case MNA_STYLE_ELECTRO_808: proj->scale = (c > 0.50f) ? MNA_SCALE_HIJAZ : MNA_SCALE_MINOR; proj->bpm = (uint16_t)(122u + (mna_rng_next(rng) % 8u)); proj->swing = 53u; break;
+    default:                    proj->scale = MNA_SCALE_PHRYGIAN; proj->bpm = (uint16_t)(128u + (mna_rng_next(rng) % 8u)); proj->swing = 50u; break;
     }
 
-    /* Curated 4-track Acid presets per club style */
     static const uint8_t k_style_presets[MNA_STYLE_COUNT][4] = {
         { MNA_KIT_ACID_HOUSE,  MNA_ACIDA_CLASSIC_SAW, MNA_ACIDB_LIQUID_SQR,  MNA_RAVE_STAB        },
         { MNA_KIT_909_TECHNO,  MNA_ACIDA_DEVIL_OVRDR, MNA_ACIDB_SCREAM_DIST, MNA_RAVE_WAREHOUSE   },
@@ -508,8 +688,9 @@ void mna_gen_full_track(mna_project_t *proj, uint32_t *rng)
     };
 
     for (uint8_t t = 0u; t < MNA_NUM_TRACKS; ++t) {
-        uint8_t p_id = k_style_presets[st][t];
-        if (c > 0.65f && mna_rng_unif(rng) < (c - 0.5f)) {
+        uint8_t bank_off = (uint8_t)((mna_rng_next(rng) % 3u) * 6u);
+        uint8_t p_id = (uint8_t)((k_style_presets[st][t] + bank_off) % MNA_NUM_PRESETS);
+        if (c > 0.60f && mna_rng_unif(rng) < (c - 0.40f)) {
             p_id = (uint8_t)(mna_rng_next(rng) % MNA_NUM_PRESETS);
         }
         proj->tracks[t].preset = p_id;
@@ -518,19 +699,20 @@ void mna_gen_full_track(mna_project_t *proj, uint32_t *rng)
         proj->tracks[t].solo = 0u;
     }
 
-    /* Polymetric Acid magic in HYPNO MIN or high CAOS (e.g. ACID B = 12 steps vs Drums 16!) */
+    /* R-ACID-cycle: Polymetric 12-step Acid B in HYPNO MIN or high CAOS */
     proj->tracks[MNA_TRK_DRUMS].length   = 16u;
     proj->tracks[MNA_TRK_ACID_A].length  = 16u;
-    proj->tracks[MNA_TRK_ACID_B].length  = (st == MNA_STYLE_HYPNO_MIN || (c > 0.72f && (mna_rng_next(rng) & 1u))) ? 12u : 16u;
+    proj->tracks[MNA_TRK_ACID_B].length  = (st == MNA_STYLE_HYPNO_MIN || (c > 0.68f && (mna_rng_next(rng) & 1u))) ? 12u : 16u;
     proj->tracks[MNA_TRK_RAVE_HI].length = (st == MNA_STYLE_DETROIT) ? 32u : 16u;
 
     mna_harmony_ctx_t h;
     memset(&h, 0, sizeof(h));
     h.root_pc = proj->root_pc;
     h.scale   = proj->scale;
+    const mna_prog_t *pr = &k_acid_progs[st][mna_rng_next(rng) % 8u];
     for (int b = 0; b < 4; ++b) {
-        h.bar_roots[b] = h.root_pc;
-        h.bar_qual[b]  = (proj->scale == MNA_SCALE_MAJOR) ? 1u : 0u;
+        h.bar_roots[b] = (uint8_t)((h.root_pc + 12u + pr->roots[b]) % 12u);
+        h.bar_qual[b]  = pr->qual[b];
     }
 
     mna_scene_t *sc = &proj->scenes[proj->active_scene % MNA_NUM_SCENES];
@@ -545,7 +727,6 @@ void mna_gen_vary_track_pattern(mna_project_t *proj, uint8_t track_id, uint32_t 
     if (!proj || !rng) return;
     track_id %= MNA_NUM_TRACKS;
 
-    /* ALWAYS run live harmony analyzer before any pattern variation! */
     mna_harmony_ctx_t h;
     mna_analyze_harmony(proj, &h);
     proj->root_pc = h.root_pc;
@@ -556,13 +737,13 @@ void mna_gen_vary_track_pattern(mna_project_t *proj, uint8_t track_id, uint32_t 
     memcpy(&cand, sc, sizeof(cand));
 
     float c = (float)proj->chaos * 0.01f;
-    float mut_prob = 0.62f + 0.34f * c;
+    float mut_prob = 0.58f + 0.36f * c;
     mna_style_t st = (mna_style_t)(proj->style % MNA_STYLE_COUNT);
 
     if (track_id == MNA_TRK_DRUMS) {
-        mna_style_t dst = (mna_style_t)((st + 1u + (mna_rng_next(rng) % (MNA_STYLE_COUNT - 1u))) % MNA_STYLE_COUNT);
+        mna_style_t dst = (c > 0.55f) ? (mna_style_t)((st + 1u + (mna_rng_next(rng) % (MNA_STYLE_COUNT - 1u))) % MNA_STYLE_COUNT) : st;
         build_drums_pattern(&cand, dst, proj->chaos, rng);
-        float drum_mut = 0.58f + 0.35f * c;
+        float drum_mut = 0.58f + 0.34f * c;
         for (uint8_t s = 0u; s < MNA_MAX_STEPS; ++s) {
             bool anchor = ((s & 15u) == 0u);
             if (mna_rng_unif(rng) < (anchor ? drum_mut * 0.25f : drum_mut)) {
@@ -576,12 +757,12 @@ void mna_gen_vary_track_pattern(mna_project_t *proj, uint8_t track_id, uint32_t 
             if (mna_rng_unif(rng) < mut_prob) {
                 sc->acid_a[s] = cand.acid_a[s];
             } else if ((sc->acid_a[s].flags & MNA_STEP_GATE) && mna_rng_unif(rng) < 0.30f + 0.35f * c) {
-                /* Acid octave flip / accent / slide mutation locked to detected scale */
                 if (mna_rng_next(rng) & 1u) sc->acid_a[s].flags ^= MNA_STEP_ACCENT;
                 else sc->acid_a[s].flags ^= MNA_STEP_SLIDE;
                 sc->acid_a[s].note = mna_quantize_to_scale(sc->acid_a[s].note, h.root_pc, h.scale);
             }
         }
+        sanitize_acid_line(sc->acid_a, MNA_MAX_STEPS);
     } else if (track_id == MNA_TRK_ACID_B) {
         build_acid_b_pattern(&cand, &h, st, proj->chaos, rng);
         for (uint8_t s = 0u; s < MNA_MAX_STEPS; ++s) {
@@ -592,6 +773,7 @@ void mna_gen_vary_track_pattern(mna_project_t *proj, uint8_t track_id, uint32_t 
                 sc->acid_b[s].flags ^= MNA_STEP_SLIDE;
             }
         }
+        sanitize_acid_line(sc->acid_b, MNA_MAX_STEPS);
     } else {
         build_rave_hi_pattern(&cand, &h, st, proj->chaos, rng);
         for (uint8_t s = 0u; s < MNA_MAX_STEPS; ++s) {
@@ -600,7 +782,6 @@ void mna_gen_vary_track_pattern(mna_project_t *proj, uint8_t track_id, uint32_t 
             }
         }
     }
-    /* Timbre preset and p[0..3] strictly UNTOUCHED! */
 }
 
 void mna_gen_mutate_track_params(mna_project_t *proj, uint8_t track_id, uint32_t *rng)
@@ -615,7 +796,7 @@ void mna_gen_mutate_track_params(mna_project_t *proj, uint8_t track_id, uint32_t
         if (delta == 0) delta = (mna_rng_next(rng) & 1u) ? 5 : -5;
         int nv = (int)tc->p[i] + delta;
         int lo = (i == 0u && track_id == MNA_TRK_DRUMS) ? 24 : 14;
-        int hi = (i == 0u && track_id == MNA_TRK_DRUMS) ? 78 : 94;
+        int hi = (i == 0u && track_id == MNA_TRK_DRUMS) ? 78 : 92;
         tc->p[i] = (uint8_t)(nv < lo ? lo : (nv > hi ? hi : nv));
     }
 }
@@ -646,7 +827,7 @@ void mna_gen_clear_track(mna_project_t *proj, uint8_t track_id)
     }
 }
 
-/* ==================== AUTHENTIC 16-BAR ACID DJ AUTO-MIX (6 GLO TAP) ==================== */
+/* ==================== 32-BAR / 4-ARCHETYPE ACID CLUB AUTO-MIX ==================== */
 
 const char *mna_automix_phase_short(uint8_t phase)
 {
@@ -665,12 +846,11 @@ void mna_automix_set_active(mna_automix_t *am, mna_project_t *proj, bool on)
     if (!am || !proj) return;
     proj->auto_mode = on ? 1u : 0u;
     if (on) {
-        /* Snapshot user's existing Acid beat, mutes, filter cutoffs & FX cleanly! */
         am->bar_count = 0u;
-        am->phase     = 0u; /* HYP */
+        am->phase     = 0u;
         for (uint8_t t = 0u; t < MNA_NUM_TRACKS; ++t) {
-            am->saved_mutes[t] = proj->tracks[t].mute;
-            am->saved_volumes[t] = proj->tracks[t].volume;
+            am->saved_mutes[t]    = proj->tracks[t].mute;
+            am->saved_volumes[t]  = proj->tracks[t].volume;
             am->target_volumes[t] = (proj->tracks[t].volume >= 55u) ? proj->tracks[t].volume : 80u;
         }
         am->saved_acid_a_cut = proj->tracks[MNA_TRK_ACID_A].p[0];
@@ -684,7 +864,7 @@ void mna_automix_set_active(mna_automix_t *am, mna_project_t *proj, bool on)
         am->has_snapshot     = true;
     } else if (am->has_snapshot) {
         for (uint8_t t = 0u; t < MNA_NUM_TRACKS; ++t) {
-            proj->tracks[t].mute = am->saved_mutes[t];
+            proj->tracks[t].mute   = am->saved_mutes[t];
             proj->tracks[t].volume = am->saved_volumes[t];
         }
         proj->tracks[MNA_TRK_ACID_A].p[0] = am->saved_acid_a_cut;
@@ -712,14 +892,15 @@ void mna_automix_on_bar(mna_automix_t *am, mna_project_t *proj, uint32_t *rng)
     am->bar_count++;
 
     float c = (float)proj->chaos * 0.01f;
-    uint32_t cycle = am->bar_count & 15u; /* 16-bar Acid Club Set Cycle */
+    uint32_t cycle = am->bar_count & 15u;          /* 16-bar club phrasing */
+    uint32_t arch  = (am->bar_count >> 4) & 3u;    /* 4 alternating Acid set archetypes */
 
     if (cycle == 0u) {
-        /* Bar 1: EXPLOSIVE KICK + ACID SLAM! All tracks in, filter wide & punchy! */
+        /* Bar 1: Slam drop — restore all tracks & base cutoff cleanly */
         am->phase = 3u; /* SLM */
         for (uint8_t t = 0u; t < MNA_NUM_TRACKS; ++t) {
             proj->tracks[t].mute = 0u;
-            proj->tracks[t].volume = am->target_volumes[t];
+            if (proj->tracks[t].volume < am->target_volumes[t]) proj->tracks[t].volume = am->target_volumes[t];
         }
         proj->fx.flt_mix    = am->saved_flt_mix;
         proj->fx.flt_cutoff = am->saved_flt_cut;
@@ -730,17 +911,20 @@ void mna_automix_on_bar(mna_automix_t *am, mna_project_t *proj, uint32_t *rng)
         proj->tracks[MNA_TRK_ACID_B].p[0] = am->saved_acid_b_cut;
         proj->tracks[MNA_TRK_ACID_B].p[1] = am->saved_acid_b_res;
     } else if (cycle >= 1u && cycle <= 3u) {
-        /* Bars 2..4: Progressive 4-bar Acid Cutoff + Resonance Opening Build! */
+        /* Bars 2..4: Progressive Acid Cutoff + Resonance Opening (R-ACID-filter: motif stable, filter moves!) */
         am->phase = (cycle == 1u) ? 0u : 1u; /* HYP -> RIS */
-        int step_up = (int)cycle * (int)(6.0f + 8.0f * c);
-        proj->tracks[MNA_TRK_ACID_A].p[0] = clamp_u8_int((int)am->saved_acid_a_cut + step_up, 18, 92);
-        proj->tracks[MNA_TRK_ACID_A].p[1] = clamp_u8_int((int)am->saved_acid_a_res + step_up / 2, 35, 95);
-        proj->tracks[MNA_TRK_ACID_B].p[0] = clamp_u8_int((int)am->saved_acid_b_cut + step_up, 22, 94);
-        proj->tracks[MNA_TRK_ACID_B].p[1] = clamp_u8_int((int)am->saved_acid_b_res + step_up / 2, 35, 95);
+        int step_up = (int)cycle * (int)((arch == 1u ? 8.0f : 5.0f) + 7.0f * c);
+        proj->tracks[MNA_TRK_ACID_A].p[0] = clamp_u8_int((int)am->saved_acid_a_cut + step_up, 18, 90);
+        proj->tracks[MNA_TRK_ACID_A].p[1] = clamp_u8_int((int)am->saved_acid_a_res + step_up / 2, 35, 92);
+        proj->tracks[MNA_TRK_ACID_B].p[0] = clamp_u8_int((int)am->saved_acid_b_cut + step_up, 22, 92);
+        proj->tracks[MNA_TRK_ACID_B].p[1] = clamp_u8_int((int)am->saved_acid_b_res + step_up / 2, 35, 92);
     } else if (cycle == 4u || cycle == 5u) {
-        /* Bars 5..6: ACID A <-> ACID B Call-and-Response Drops */
+        /* Bars 5..6: ACID A <-> ACID B Duel or Smooth Fader Ride */
         am->phase = 4u; /* A/B */
-        if (cycle == 4u) {
+        if (arch == 1u) {
+            proj->tracks[MNA_TRK_RAVE_HI].volume = (uint8_t)(am->target_volumes[MNA_TRK_RAVE_HI] / 2u);
+            proj->tracks[MNA_TRK_ACID_B].volume  = (uint8_t)(am->target_volumes[MNA_TRK_ACID_B] * 2u / 3u);
+        } else if (cycle == 4u) {
             proj->tracks[MNA_TRK_ACID_B].mute = 1u;
             proj->tracks[MNA_TRK_RAVE_HI].mute = 0u;
         } else {
@@ -748,68 +932,67 @@ void mna_automix_on_bar(mna_automix_t *am, mna_project_t *proj, uint32_t *rng)
             if (c > 0.25f) proj->tracks[MNA_TRK_ACID_A].mute = 1u;
         }
     } else if (cycle == 6u || cycle == 7u) {
-        /* Bars 7..8: 2-Bar Kick-Out Tension Breakdown + Rising HPF + Dub Echo! */
+        /* Bars 7..8: 2-Bar Kick-Out Warehouse Breakdown + Rising HPF + Dub Echo Throw */
         am->phase = 2u; /* BRK */
-        proj->tracks[MNA_TRK_DRUMS].mute  = 1u;
-        proj->tracks[MNA_TRK_ACID_A].mute = 0u;
-        proj->tracks[MNA_TRK_ACID_B].mute = 0u;
+        proj->tracks[MNA_TRK_DRUMS].mute   = 1u;
+        proj->tracks[MNA_TRK_ACID_A].mute  = 0u;
+        proj->tracks[MNA_TRK_ACID_B].mute  = 0u;
         proj->tracks[MNA_TRK_RAVE_HI].mute = 0u;
-        uint8_t hpf_cut = (cycle == 6u) ? 62u : 72u;
-        proj->fx.flt_mix    = (uint8_t)(48u + (uint8_t)(c * 38.0f));
-        proj->fx.flt_cutoff = hpf_cut;
-        proj->fx.dly_mix    = (uint8_t)(28u + (uint8_t)(c * 34.0f));
+        proj->fx.flt_mix    = (uint8_t)(46u + (uint8_t)(c * 36.0f));
+        proj->fx.flt_cutoff = (cycle == 6u) ? 62u : 72u;
+        proj->fx.dly_mix    = (uint8_t)(28u + (uint8_t)(c * 32.0f));
         proj->fx.dly_fb     = (uint8_t)(52u + (uint8_t)(c * 24.0f));
-        proj->tracks[MNA_TRK_ACID_A].p[0] = clamp_u8_int((int)am->saved_acid_a_cut + 24, 24, 92);
-        proj->tracks[MNA_TRK_ACID_A].p[1] = clamp_u8_int((int)am->saved_acid_a_res + 16, 45, 96);
+        proj->tracks[MNA_TRK_ACID_A].p[0] = clamp_u8_int((int)am->saved_acid_a_cut + 22, 24, 90);
+        proj->tracks[MNA_TRK_ACID_A].p[1] = clamp_u8_int((int)am->saved_acid_a_res + 14, 45, 92);
     } else if (cycle == 8u) {
-        /* Bar 9: EXPLOSIVE KICK + ACID SLAM back into main club drop! */
+        /* Bar 9: Explosive Club Drop + Single-Track Harmonic Evolution */
         am->phase = 3u; /* SLM */
         for (uint8_t t = 0u; t < MNA_NUM_TRACKS; ++t) {
             proj->tracks[t].mute = 0u;
-            proj->tracks[t].volume = am->target_volumes[t];
+            if (proj->tracks[t].volume < am->target_volumes[t]) proj->tracks[t].volume = am->target_volumes[t];
         }
         proj->fx.flt_mix    = am->saved_flt_mix;
         proj->fx.flt_cutoff = am->saved_flt_cut;
         proj->fx.dly_mix    = am->saved_dly_mix;
         proj->fx.dly_fb     = am->saved_dly_fb;
-        /* Evolve 1 Acid/Drum track harmonically on the drop scaled by CAOS */
-        if (mna_rng_unif(rng) < 0.45f + 0.50f * c) {
+        if (mna_rng_unif(rng) < 0.45f + 0.48f * c) {
             uint8_t t = (uint8_t)(mna_rng_next(rng) % MNA_NUM_TRACKS);
             mna_gen_vary_track_pattern(proj, t, rng);
         }
     } else if (cycle == 10u || cycle == 11u) {
-        /* Bars 11..12: Acid Dub Throw */
+        /* Bars 11..12: Acid Dub Echo Throw (reduced delay tail on slides via moderate mix) */
         am->phase = 5u; /* DUB */
         if (c > 0.15f) {
-            proj->fx.dly_mix = (uint8_t)(26u + (uint8_t)(c * 36.0f));
-            proj->fx.dly_fb  = (uint8_t)(46u + (uint8_t)(c * 28.0f));
+            proj->fx.dly_mix = (uint8_t)(24u + (uint8_t)(c * 32.0f));
+            proj->fx.dly_fb  = (uint8_t)(46u + (uint8_t)(c * 26.0f));
         }
     } else if (cycle == 12u || cycle == 13u) {
-        /* Bars 13..14: CAOS-scaled Accent/Slide & Timbre Mutations */
+        /* Bars 13..14: Bounded Accent/Slide & Timbre Morph (with C13 sanitize!) */
         am->phase = 6u; /* VAR */
         proj->fx.dly_mix = am->saved_dly_mix;
         proj->fx.dly_fb  = am->saved_dly_fb;
-        if (c > 0.20f && mna_rng_unif(rng) < 0.45f + 0.50f * c) {
+        if (c > 0.20f && mna_rng_unif(rng) < 0.45f + 0.48f * c) {
             mna_scene_t *sc = &proj->scenes[proj->active_scene % MNA_NUM_SCENES];
             for (uint8_t s = 0u; s < 16u; ++s) {
                 if ((sc->acid_a[s].flags & MNA_STEP_GATE) && mna_rng_unif(rng) < 0.18f * c) {
                     sc->acid_a[s].flags ^= ((mna_rng_next(rng) & 1u) ? MNA_STEP_ACCENT : MNA_STEP_SLIDE);
                 }
             }
+            sanitize_acid_line(sc->acid_a, MNA_MAX_STEPS);
             uint8_t t = (uint8_t)(1u + (mna_rng_next(rng) % 3u));
             mna_gen_mutate_track_params(proj, t, rng);
         }
-    } else if (cycle == 14u || cycle == 15u) {
-        /* Bars 15..16: Turnaround Tension Build + HPF Sweep into Bar 1 Slam! */
+    } else if (cycle == 15u) {
+        /* Bar 16: Turnaround HPF rise + Acid cutoff peak into next cycle */
         am->phase = 1u; /* RIS */
-        proj->fx.flt_mix    = (uint8_t)(38u + (uint8_t)(c * 42.0f));
-        proj->fx.flt_cutoff = (cycle == 14u) ? 60u : 70u;
-        if (cycle == 15u && c > 0.40f) proj->tracks[MNA_TRK_DRUMS].mute = 1u;
-    } else {
-        am->phase = 0u; /* HYP */
+        proj->fx.flt_mix    = (uint8_t)(38u + (uint8_t)(c * 40.0f));
+        proj->fx.flt_cutoff = 68u;
+        if (arch == 3u && mna_rng_unif(rng) < 0.55f + 0.35f * c) {
+            mna_gen_vary_track_pattern(proj, MNA_TRK_DRUMS, rng);
+        }
     }
 
-    /* Smoothly swell any manually lowered active channel back up to target mix volume */
+    /* Smoothly recover any manually lowered active channel back to target mix volume */
     for (uint8_t t = 0u; t < MNA_NUM_TRACKS; ++t) {
         if (!proj->tracks[t].mute && proj->tracks[t].volume < am->target_volumes[t]) {
             uint8_t next_v = (uint8_t)(proj->tracks[t].volume + 20u);

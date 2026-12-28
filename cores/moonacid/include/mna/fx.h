@@ -52,9 +52,15 @@ typedef struct {
     float         rev_b3[MNA_REV_D3];
     uint16_t      rev_i0, rev_i1, rev_i2, rev_i3;
     float         rev_lp[4];
+    mna_onepole_t rev_hp_l, rev_hp_r;
     uint8_t       rev_decim;
     float         rev_last_l, rev_last_r;
     float         rev_mix_sm;
+
+    /* Research-backed Mixing DSP: Mono Sub (<140 Hz) + Acid Resonance Peak Tamer */
+    mna_onepole_t sub_mono_hp;
+    mna_onepole_t acid_hp_l, acid_hp_r;
+    float         acid_reso_env;
 
     /* Master Bus Glue & Limiter */
     float         comp_env;

@@ -53,6 +53,8 @@ void mna_seq_start(mna_seq_t *seq, const mna_project_t *proj)
     seq->midi_clk_phase = 0u;
     seq->last_acid_accent = false;
     seq->last_acid_slide  = false;
+    seq->pend_drum_rem    = 0u;
+    seq->pend_drum_mask   = 0u;
     for (uint8_t t = 0u; t < MNA_NUM_TRACKS; ++t) {
         seq->step_idx[t] = 0u;
         seq->gate_rem[t] = 0u;
@@ -70,6 +72,8 @@ void mna_seq_stop(mna_seq_t *seq, mna_acid_track_t *acid_a, mna_acid_track_t *ac
     seq->playing = false;
     seq->last_acid_accent = false;
     seq->last_acid_slide  = false;
+    seq->pend_drum_rem    = 0u;
+    seq->pend_drum_mask   = 0u;
     mna_acid_track_note_off(acid_a);
     mna_acid_track_note_off(acid_b);
     mna_rave_hi_all_notes_off(rave_hi);
@@ -95,13 +99,42 @@ static void fire_step(mna_seq_t *seq,
 {
     const mna_scene_t *sc = &proj->scenes[proj->active_scene % MNA_NUM_SCENES];
 
-    /* Track 1: DRUMS */
+    /* Track 1: DRUMS (with sample-accurate microtiming offset from ds->micro) */
     {
         uint8_t len = sanitize_len(proj->tracks[MNA_TRK_DRUMS].length);
         uint8_t s = seq->step_idx[MNA_TRK_DRUMS] % len;
         const mna_drum_step_t *ds = &sc->drums[s];
+        /* Flush any previous pending micro-timed hit before scheduling a new one */
+        if (seq->pend_drum_rem > 0u && seq->pend_drum_mask != 0u) {
+            mna_drums_trigger(drums, seq->pend_drum_mask, seq->pend_drum_vel, seq->pend_drum_acc,
+                              &proj->tracks[MNA_TRK_DRUMS]);
+            seq->pend_drum_rem = 0u;
+            seq->pend_drum_mask = 0u;
+        }
         if (ds->mask != 0u) {
-            mna_drums_trigger(drums, ds->mask, ds->vel, ds->accent_mask, &proj->tracks[MNA_TRK_DRUMS]);
+            if (ds->micro > 0) {
+                /* Keep Kick locked on-grid; apply microtiming groove delay to off-grid percussion/hats */
+                uint8_t grid_mask = ds->mask & MNA_DRUM_BIT_KICK;
+                uint8_t mic_mask  = (uint8_t)(ds->mask & ~MNA_DRUM_BIT_KICK);
+                if (grid_mask != 0u) {
+                    mna_drums_trigger(drums, grid_mask, ds->vel, (uint8_t)(ds->accent_mask & grid_mask),
+                                      &proj->tracks[MNA_TRK_DRUMS]);
+                }
+                if (mic_mask != 0u) {
+                    uint32_t delay_s = (uint32_t)(((uint32_t)ds->micro * seq->cur_step_len_samples) / 24u);
+                    if (delay_s > 0u && delay_s < seq->cur_step_len_samples) {
+                        seq->pend_drum_rem  = delay_s;
+                        seq->pend_drum_mask = mic_mask;
+                        seq->pend_drum_vel  = ds->vel;
+                        seq->pend_drum_acc  = (uint8_t)(ds->accent_mask & mic_mask);
+                    } else {
+                        mna_drums_trigger(drums, mic_mask, ds->vel, (uint8_t)(ds->accent_mask & mic_mask),
+                                          &proj->tracks[MNA_TRK_DRUMS]);
+                    }
+                }
+            } else {
+                mna_drums_trigger(drums, ds->mask, ds->vel, ds->accent_mask, &proj->tracks[MNA_TRK_DRUMS]);
+            }
         }
         seq->step_idx[MNA_TRK_DRUMS] = (uint8_t)((s + 1u) % len);
     }
@@ -186,6 +219,12 @@ void mna_seq_tick_sample(mna_seq_t *seq,
 
     if (seq->sample_in_step == 0u) {
         fire_step(seq, proj, drums, acid_a, acid_b, rave_hi, rng);
+    } else if (seq->pend_drum_rem > 0u) {
+        if (--seq->pend_drum_rem == 0u && seq->pend_drum_mask != 0u) {
+            mna_drums_trigger(drums, seq->pend_drum_mask, seq->pend_drum_vel, seq->pend_drum_acc,
+                              &proj->tracks[MNA_TRK_DRUMS]);
+            seq->pend_drum_mask = 0u;
+        }
     }
 
     if (proj->midi_clk_mode == 1u && seq->midi_clk_period > 0u) {

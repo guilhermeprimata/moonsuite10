@@ -272,7 +272,7 @@ void mna_engine_process(mna_engine_t *eng, float *out_lr, uint32_t frames)
 
         uint32_t sub = chunk;
         if (eng->seq.playing) {
-            /* Split sub-block at next step or MIDI clock edge */
+            /* Split sub-block at next step or pending microtiming drum edge */
             uint32_t rem_step = (eng->seq.sample_in_step == 0u) ? 1u
                               : ((eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                  ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u);
@@ -282,12 +282,18 @@ void mna_engine_process(mna_engine_t *eng, float *out_lr, uint32_t frames)
                                     &eng->acid_a, &eng->acid_b, &eng->rave_hi, &eng->rng);
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem + 1u) {
+                    if (sub > eng->seq.pend_drum_rem) sub = eng->seq.pend_drum_rem;
+                }
                 if (sub > rem + 1u) sub = rem + 1u;
                 for (uint32_t k = 1u; k < sub; ++k) {
                     mna_seq_tick_sample(&eng->seq, &eng->project, &eng->drums,
                                         &eng->acid_a, &eng->acid_b, &eng->rave_hi, &eng->rng);
                 }
             } else {
+                if (eng->seq.pend_drum_rem > 1u && (eng->seq.pend_drum_rem - 1u) < rem_step) {
+                    rem_step = eng->seq.pend_drum_rem - 1u;
+                }
                 if (sub > rem_step) sub = rem_step;
                 for (uint32_t k = 0u; k < sub; ++k) {
                     mna_seq_tick_sample(&eng->seq, &eng->project, &eng->drums,

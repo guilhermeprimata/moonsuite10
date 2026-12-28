@@ -8,15 +8,15 @@ void mch_project_init_default(mch_project_t *proj)
     memset(proj, 0, sizeof(*proj));
     proj->magic        = MCH_PROJECT_MAGIC;
     proj->version      = MCH_FORMAT_VERSION;
-    proj->bpm          = 138u; /* Iconic 94 BPM West Coast Hip-Hop pocket */
+    proj->bpm          = 138u; /* Classic 8-bit / VGM tempo (95-180 BPM) */
     proj->swing        = 50u; /* Subtle MPC groove */
     proj->chaos        = 35u; /* Creative sweet spot */
     proj->style        = MCH_STYLE_WESTCOAST;
-    proj->root_pc      = 2u;  /* D Dorian / Minor */
-    proj->scale        = MCH_SCALE_DORIAN;
+    proj->root_pc      = 0u;  /* C Major (classic NES/Chiptune default) */
+    proj->scale        = MCH_SCALE_MAJOR;
     proj->active_scene = 0u;
     proj->auto_mode    = 0u;
-    proj->sidechain    = 38u;
+    proj->sidechain    = 12u; /* Crisp chip headroom (RUL-CHP-002) */
     proj->rng_seed     = 0x19940913u;
 
     /* Track defaults: 16 steps, balanced punchy mix */
@@ -49,12 +49,12 @@ void mch_project_init_default(mch_project_t *proj)
     proj->fx.dly_div    = 1u;   /* 1/8 note */
     proj->fx.dly_fb     = 32u;
     proj->fx.dly_tone   = 55u;
-    proj->fx.dly_mix    = 14u;   /* Auto-bypass OFF until dialed in */
+    proj->fx.dly_mix    = 10u;  /* Subtle tracker echo */
 
     proj->fx.rev_decay  = 46u;
     proj->fx.rev_damp   = 58u;
     proj->fx.rev_size   = 50u;
-    proj->fx.rev_mix    = 10u;  /* Light studio room glue */
+    proj->fx.rev_mix    = 6u;   /* Crisp tight arcade room */
 
     /* Populate initial West Coast 90s Hip-Hop showcase groove */
     uint32_t seed = proj->rng_seed;
@@ -183,6 +183,7 @@ void mch_engine_process(mch_engine_t *eng, float *out_lr, uint32_t frames)
                 mch_seq_tick_sample(&eng->seq, &eng->project, &eng->drums, &eng->bass, &eng->mid, &eng->hi, &eng->rng);
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 /* Advance remaining (sub - 1) samples in step counter */
                 eng->seq.sample_in_step += (sub - 1u);
@@ -192,6 +193,7 @@ void mch_engine_process(mch_engine_t *eng, float *out_lr, uint32_t frames)
             } else {
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 eng->seq.sample_in_step += sub;
                 if (eng->seq.sample_in_step >= eng->seq.cur_step_len_samples) {
@@ -222,6 +224,9 @@ void mch_engine_process(mch_engine_t *eng, float *out_lr, uint32_t frames)
 
         mch_mixer_fx_process(&eng->mixer, &eng->project, in_l, in_r,
                              eng->drums.kick_env_out, &out_lr[done * 2u], sub);
+        if (eng->seq.playing) {
+            mch_seq_advance_pending(&eng->seq, &eng->project, &eng->drums, sub);
+        }
         done += sub;
     }
 }

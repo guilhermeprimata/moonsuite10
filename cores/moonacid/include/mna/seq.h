@@ -24,6 +24,12 @@ typedef struct {
     bool          last_acid_accent;
     bool          last_acid_slide;
 
+    /* Sample-accurate drum microtiming queue (from ds->micro 96-PPQN offset) */
+    uint32_t      pend_drum_rem;
+    uint8_t       pend_drum_mask;
+    uint8_t       pend_drum_vel;
+    uint8_t       pend_drum_acc;
+
     /* Acid DJ Auto-Mix arranger */
     mna_automix_t automix;
 

@@ -49,8 +49,11 @@ typedef struct {
     uint8_t       rev_decim;
     float         rev_last_l, rev_last_r;
     float         rev_mix_sm;
+    mch_onepole_t rev_hp_l, rev_hp_r;       /* RUL-CHP-002: 300 Hz crisp reverb return HPF */
+    mch_onepole_t rev_lp_out_l, rev_lp_out_r; /* 7.5 kHz anti-fizz tail LPF */
+    mch_onepole_t sub_mono_hp;              /* Strict mono sub < 140 Hz (NES/SID clean bass) */
 
-    /* Master Bus Glue & Limiter */
+    /* Master Bus Crisp Headroom & Limiter */
     float         comp_env;
     float         lim_env;
     float         scope[64];

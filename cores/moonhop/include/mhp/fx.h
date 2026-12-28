@@ -46,9 +46,13 @@ typedef struct {
     float         rev_b3[MHP_REV_D3];
     uint16_t      rev_i0, rev_i1, rev_i2, rev_i3;
     float         rev_lp[4];
+    mhp_onepole_t rev_hp_l, rev_hp_r;
     uint8_t       rev_decim;
     float         rev_last_l, rev_last_r;
     float         rev_mix_sm;
+
+    /* Research-backed Hip-Hop Mixing DSP: Strict Mono Sub (<140 Hz) + Clean Reverb Return */
+    mhp_onepole_t sub_mono_hp;
 
     /* Master Bus Glue & Limiter */
     float         comp_env;

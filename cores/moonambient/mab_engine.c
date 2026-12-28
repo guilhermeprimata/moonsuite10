@@ -8,15 +8,15 @@ void mab_project_init_default(mab_project_t *proj)
     memset(proj, 0, sizeof(*proj));
     proj->magic        = MAB_PROJECT_MAGIC;
     proj->version      = MAB_FORMAT_VERSION;
-    proj->bpm          = 76u; /* Iconic 94 BPM West Coast Hip-Hop pocket */
+    proj->bpm          = 72u; /* Spacious Ambient pulse (50-90 BPM window) */
     proj->swing        = 50u; /* Subtle MPC groove */
     proj->chaos        = 35u; /* Creative sweet spot */
     proj->style        = MAB_STYLE_WESTCOAST;
-    proj->root_pc      = 2u;  /* D Dorian / Minor */
-    proj->scale        = MAB_SCALE_DORIAN;
+    proj->root_pc      = 4u;  /* E Lydian (floating ambient default) */
+    proj->scale        = MAB_SCALE_AEOLIAN;   /* Slot 0 = LYD */
     proj->active_scene = 0u;
     proj->auto_mode    = 0u;
-    proj->sidechain    = 12u;
+    proj->sidechain    = 6u;  /* Minimal transparent sidechain (RUL-AMB-003) */
     proj->rng_seed     = 0x19940913u;
 
     /* Track defaults: 16 steps, balanced punchy mix */
@@ -59,7 +59,7 @@ void mab_project_init_default(mab_project_t *proj)
     /* Populate initial West Coast 90s Hip-Hop showcase groove */
     uint32_t seed = proj->rng_seed;
     mab_gen_full_beat(proj, &seed);
-    proj->bpm = 76u;
+    proj->bpm = 72u;
     proj->swing = 50u;
     proj->rng_seed = seed;
 }
@@ -183,6 +183,7 @@ void mab_engine_process(mab_engine_t *eng, float *out_lr, uint32_t frames)
                 mab_seq_tick_sample(&eng->seq, &eng->project, &eng->drums, &eng->bass, &eng->mid, &eng->hi, &eng->rng);
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 /* Advance remaining (sub - 1) samples in step counter */
                 eng->seq.sample_in_step += (sub - 1u);
@@ -192,6 +193,7 @@ void mab_engine_process(mab_engine_t *eng, float *out_lr, uint32_t frames)
             } else {
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 eng->seq.sample_in_step += sub;
                 if (eng->seq.sample_in_step >= eng->seq.cur_step_len_samples) {
@@ -222,6 +224,9 @@ void mab_engine_process(mab_engine_t *eng, float *out_lr, uint32_t frames)
 
         mab_mixer_fx_process(&eng->mixer, &eng->project, in_l, in_r,
                              eng->drums.kick_env_out, &out_lr[done * 2u], sub);
+        if (eng->seq.playing) {
+            mab_seq_advance_pending(&eng->seq, &eng->project, &eng->drums, sub);
+        }
         done += sub;
     }
 }

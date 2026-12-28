@@ -24,6 +24,14 @@ typedef struct {
     uint8_t  midi_tx_buf[32];
     uint8_t  midi_tx_r, midi_tx_w;
 
+    /* Sample-accurate microtiming & sub-step ratchet roll queue */
+    uint32_t pend_drum_rem;
+    uint32_t pend_roll_gap;
+    uint8_t  pend_drum_mask;
+    uint8_t  pend_drum_vel;
+    uint8_t  pend_drum_acc;
+    uint8_t  pend_roll_cnt;
+
     mhp_autojam_t autojam;
     float         sr;
 } mhp_seq_t;
@@ -34,6 +42,11 @@ void mhp_seq_start(mhp_seq_t *seq, const mhp_project_t *proj);
 void mhp_seq_stop(mhp_seq_t *seq, mhp_bass_t *bass, mhp_mid_t *mid, mhp_hi_t *hi);
 
 /* Advance sequencer by 1 sample (returns true if a step fired on any track) */
+void mhp_seq_advance_pending(mhp_seq_t *seq,
+                               const mhp_project_t *proj,
+                               mhp_drums_t *drums,
+                               uint32_t samples);
+
 void mhp_seq_tick_sample(mhp_seq_t *seq,
                          mhp_project_t *proj,
                          mhp_drums_t *drums,

@@ -1,6 +1,11 @@
-/* MOONAMBIENT Harmony Analyzer, CAOS Generative/Variation Engine & Autonomous Auto-Jam
- * Implements: live tonality/harmony detection, Kick-Bass interlock, LIL & anti-b9 guards,
- * Euclidean overlays, MPC/Dilla style recipes, and bounded normal timbre mutations. */
+/* MOONAMBIENT Generative Composition, Modal Harmony & Slow-Evolution Auto-Mix (Primata v2.1)
+ * Implements Primata Musicology RUL-AMB-001, R-AMBIENT-minimum_gap, R-AMBIENT-silence, R-AMBIENT-tail:
+ *  - 6 authentic Ambient styles: SPACE AMB, DARK DRN, TAPE ETH, BIOLUM, ARCTIC, BERLIN
+ *  - Accurate Lydian/Dorian/Minor/Major/Pentatonic/Hirajoshi/Quartal pitch-class bitmasks
+ *  - 48 modal & open-voicing Ambient progressions (8/style) avoiding harsh functional tension
+ *  - Brian Eno asynchronous polymetric track loops (16 / 24 / 32 / 20 steps) for non-repeating drift
+ *  - Minimum-gap spacing (R-AMBIENT-minimum_gap) for sparse crystalline chimes & Berlin 12-step arps
+ *  - 32-bar / 4-archetype Laurie Spiegel slow-swell Auto-Mix preserving reverb/delay tails. */
 #include "mab/gen.h"
 #include "mab/dsp.h"
 #include "mab/voices.h"
@@ -18,60 +23,72 @@ static const char *k_style_names[MAB_STYLE_COUNT] = {
     "SPACE AMB", "DARK DRN", "TAPE ETH", "BIOLUM", "ARCTIC", "BERLIN"
 };
 
-/* Scale pitch-class bitmasks (bit 0 = root .. bit 11 = maj7) */
+/* Explicit scale pitch-class bitmasks matching k_scale_short exactly */
 static const uint16_t k_scale_masks[MAB_SCALE_COUNT] = {
-    0x0AD5u, /* AEOLIAN:   0, 2, 3, 5, 7, 8, 10 */
-    0x0AD5u ^ (1u << 8) ^ (1u << 9), /* DORIAN: 0, 2, 3, 5, 7, 9, 10 */
-    0x05ADu, /* PHRYGIAN:  0, 1, 3, 5, 7, 8, 10 */
-    0x0AB5u, /* MAJOR:     0, 2, 4, 5, 7, 9, 11 */
-    0x05B3u, /* PHRYG_DOM: 0, 1, 4, 5, 7, 8, 10 (Hijaz) */
-    0x018Du, /* HIRAJOSHI: 0, 2, 3, 7, 8 */
-    0x04A5u  /* YO_QUARTAL:0, 2, 5, 7, 10 */
+    /* 0: LYDIAN     0, 2, 4, 6, 7, 9, 11 */
+    (1u<<0)|(1u<<2)|(1u<<4)|(1u<<6)|(1u<<7)|(1u<<9)|(1u<<11),
+    /* 1: DORIAN     0, 2, 3, 5, 7, 9, 10 */
+    (1u<<0)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<7)|(1u<<9)|(1u<<10),
+    /* 2: AEOLIAN    0, 2, 3, 5, 7, 8, 10 */
+    (1u<<0)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<7)|(1u<<8)|(1u<<10),
+    /* 3: MAJOR      0, 2, 4, 5, 7, 9, 11 */
+    (1u<<0)|(1u<<2)|(1u<<4)|(1u<<5)|(1u<<7)|(1u<<9)|(1u<<11),
+    /* 4: PENTATONIC 0, 2, 4, 7, 9 */
+    (1u<<0)|(1u<<2)|(1u<<4)|(1u<<7)|(1u<<9),
+    /* 5: HIRAJOSHI  0, 2, 3, 7, 8 */
+    (1u<<0)|(1u<<2)|(1u<<3)|(1u<<7)|(1u<<8),
+    /* 6: QUARTAL/YO 0, 2, 5, 7, 10 */
+    (1u<<0)|(1u<<2)|(1u<<5)|(1u<<7)|(1u<<10)
 };
 
-/* Scale degree tables (up to 7 intervals per scale) */
-static const uint8_t k_scale_lens[MAB_SCALE_COUNT] = { 7u, 7u, 7u, 7u, 7u, 5u, 5u };
+static const uint8_t k_scale_lens[MAB_SCALE_COUNT] = { 7u, 7u, 7u, 7u, 5u, 5u, 5u };
 static const uint8_t k_scale_deg[MAB_SCALE_COUNT][7] = {
-    { 0, 2, 3, 5, 7, 8, 10 },
-    { 0, 2, 3, 5, 7, 9, 10 },
-    { 0, 1, 3, 5, 7, 8, 10 },
-    { 0, 2, 4, 5, 7, 9, 11 },
-    { 0, 1, 4, 5, 7, 8, 10 },
-    { 0, 2, 3, 7, 8, 0,  0 },
-    { 0, 2, 5, 7, 10,0,  0 }
+    { 0, 2, 4, 6, 7, 9, 11 }, /* LYD */
+    { 0, 2, 3, 5, 7, 9, 10 }, /* DOR */
+    { 0, 2, 3, 5, 7, 8, 10 }, /* MIN */
+    { 0, 2, 4, 5, 7, 9, 11 }, /* MAJ */
+    { 0, 2, 4, 7, 9, 0,  0 }, /* PNT */
+    { 0, 2, 3, 7, 8, 0,  0 }, /* HIR */
+    { 0, 2, 5, 7, 10,0,  0 }  /* QRT */
 };
 
-/* Curated Hip-Hop chord progressions (relative semitone offsets + quality 0=min,1=maj,2=dom,3=sus2) */
+/* 48 Ambient Modal Progressions (8 per style; quality 0=min, 1=maj, 2=open/dom, 3=sus2) */
 typedef struct {
     int8_t  roots[4];
     uint8_t qual[4];
 } mab_prog_t;
 
-static const mab_prog_t k_progs[MAB_STYLE_COUNT][6] = {
-    /* WESTCOAST 94 */
-    { { { 0, 5, 0, 5 }, { 0, 2, 0, 2 } },   { { 0, 10, 8, 7 }, { 0, 1, 1, 2 } },
-      { { 0, 3, 5, 7 }, { 0, 1, 2, 2 } },   { { 0, 0, 10, 5 }, { 0, 0, 1, 2 } },
-      { { 0, 5, 8, 7 }, { 0, 2, 1, 2 } },   { { 0, 10, 5, 7 }, { 0, 1, 2, 2 } } },
-    /* BOOMBAP */
-    { { { 0, 0, 5, 5 }, { 0, 0, 0, 0 } },   { { 0, 8, 5, 7 },  { 0, 1, 0, 2 } },
-      { { 0, 10, 8, 7 },{ 0, 1, 1, 2 } },   { { 0, 5, 3, 7 },  { 0, 0, 1, 2 } },
-      { { 0, 8, 10, 7 },{ 0, 1, 1, 2 } },   { { 0, 3, 8, 5 },  { 0, 1, 1, 0 } } },
-    /* JAZZHOP */
-    { { { 2, 7, 0, 9 }, { 0, 2, 1, 0 } },   { { 0, 5, 10, 0 }, { 0, 0, 2, 0 } },
-      { { 4, 9, 2, 7 }, { 0, 0, 0, 2 } },   { { 0, 9, 2, 7 },  { 1, 0, 0, 2 } },
-      { { 5, 4, 2, 0 }, { 1, 0, 0, 1 } },   { { 2, 1, 0, 9 },  { 0, 2, 1, 0 } } },
-    /* LOFI */
-    { { { 0, 4, 9, 5 }, { 1, 0, 0, 1 } },   { { 0, 10, 8, 10 },{ 0, 1, 1, 1 } },
-      { { 0, 5, 2, 7 }, { 1, 1, 0, 2 } },   { { 9, 5, 0, 7 },  { 0, 1, 1, 3 } },
-      { { 2, 7, 4, 9 }, { 0, 2, 0, 0 } },   { { 0, 2, 5, 0 },  { 1, 3, 1, 1 } } },
-    /* TRAP / DRILL */
-    { { { 0, 8, 10, 0 },{ 0, 1, 1, 0 } },   { { 0, 0, 8, 7 },  { 0, 3, 1, 2 } },
-      { { 0, 1, 8, 7 }, { 0, 1, 1, 2 } },   { { 0, 5, 8, 7 },  { 0, 0, 1, 2 } },
-      { { 0, 0, 1, 0 }, { 0, 3, 1, 0 } },   { { 0, 8, 5, 1 },  { 0, 1, 0, 1 } } },
-    /* RAGGA / DUB */
-    { { { 0, 10, 5, 0 },{ 0, 1, 0, 0 } },   { { 0, 8, 10, 0 }, { 0, 1, 1, 0 } },
-      { { 0, 10, 0, 10},{ 0, 1, 0, 1 } },   { { 0, 5, 10, 5 }, { 0, 0, 1, 0 } },
-      { { 0, 8, 5, 7 }, { 0, 1, 0, 2 } },   { { 0, 2, 10, 0 }, { 0, 3, 1, 0 } } }
+static const mab_prog_t k_progs[MAB_STYLE_COUNT][8] = {
+    /* 0: SPACE AMB — Floating Lydian & Eno Music for Airports progressions */
+    { { { 0, 0, 2, 2 },  { 1, 3, 1, 3 } },  { { 0, 7, 2, 0 },  { 1, 3, 1, 1 } },
+      { { 0, 4, 9, 7 },  { 1, 0, 0, 3 } },  { { 0, 2, 4, 2 },  { 1, 1, 0, 3 } },
+      { { 0, 7, 9, 2 },  { 3, 1, 0, 1 } },  { { 0, 0, 7, 7 },  { 1, 1, 3, 3 } },
+      { { 0, 9, 2, 7 },  { 1, 0, 1, 3 } },  { { 0, 5, 7, 0 },  { 1, 1, 3, 1 } } },
+    /* 1: DARK DRN — Glacial Pedal Drones, Deep Minor/Phrygian Tectonic Shifts */
+    { { { 0, 0, 0, 0 },  { 3, 0, 3, 0 } },  { { 0, 0, 8, 8 },  { 0, 3, 1, 3 } },
+      { { 0, 0, 10, 0 }, { 0, 0, 3, 0 } },  { { 0, 7, 8, 0 },  { 3, 3, 1, 0 } },
+      { { 0, 0, 5, 5 },  { 0, 3, 0, 3 } },  { { 0, 3, 8, 0 },  { 0, 1, 1, 3 } },
+      { { 0, 10, 7, 0 }, { 3, 3, 0, 3 } },  { { 0, 8, 5, 0 },  { 0, 1, 0, 3 } } },
+    /* 2: TAPE ETH — Warm Dorian/Ambient Dub Cassette Loops */
+    { { { 0, 5, 0, 5 },  { 0, 1, 0, 3 } },  { { 0, 10, 5, 0 }, { 0, 1, 1, 0 } },
+      { { 0, 2, 5, 0 },  { 0, 0, 1, 3 } },  { { 0, 7, 10, 5 }, { 0, 0, 1, 1 } },
+      { { 0, 0, 10, 10 },{ 0, 3, 1, 3 } },  { { 0, 3, 5, 10 }, { 0, 1, 1, 1 } },
+      { { 0, 9, 5, 2 },  { 1, 0, 1, 0 } },  { { 0, 5, 7, 0 },  { 3, 1, 0, 3 } } },
+    /* 3: BIOLUM — Pentatonic & Hirajoshi Organic Forest Soundscapes */
+    { { { 0, 7, 9, 4 },  { 3, 1, 0, 0 } },  { { 0, 2, 7, 0 },  { 3, 3, 3, 1 } },
+      { { 0, 4, 7, 9 },  { 1, 0, 3, 0 } },  { { 0, 3, 7, 8 },  { 0, 1, 3, 1 } },
+      { { 0, 5, 7, 10 }, { 3, 3, 3, 1 } },  { { 0, 2, 5, 7 },  { 3, 0, 1, 3 } },
+      { { 0, 9, 4, 7 },  { 1, 0, 0, 3 } },  { { 0, 7, 2, 9 },  { 3, 1, 3, 0 } } },
+    /* 4: ARCTIC — Crystalline Quartal & Open-Fifth Ice Landscapes */
+    { { { 0, 0, 7, 5 },  { 3, 3, 3, 3 } },  { { 0, 5, 10, 7 }, { 3, 3, 1, 3 } },
+      { { 0, 2, 7, 0 },  { 3, 3, 3, 3 } },  { { 0, 10, 5, 0 }, { 3, 1, 3, 3 } },
+      { { 0, 7, 0, 10 }, { 3, 3, 3, 1 } },  { { 0, 3, 10, 5 }, { 0, 1, 3, 3 } },
+      { { 0, 8, 10, 0 }, { 3, 1, 3, 3 } },  { { 0, 5, 0, 7 },  { 3, 3, 3, 3 } } },
+    /* 5: BERLIN — Tangerine Dream / Klaus Schulze Hypnotic Modular Cycles */
+    { { { 0, 0, 10, 8 }, { 0, 0, 1, 1 } },  { { 0, 0, 5, 7 },  { 0, 3, 0, 0 } },
+      { { 0, 10, 5, 0 }, { 0, 1, 0, 3 } },  { { 0, 0, 3, 10 }, { 0, 0, 1, 1 } },
+      { { 0, 7, 5, 0 },  { 0, 0, 1, 0 } },  { { 0, 8, 10, 0 }, { 0, 1, 1, 0 } },
+      { { 0, 2, 5, 7 },  { 0, 3, 1, 0 } },  { { 0, 0, 7, 10 }, { 0, 3, 0, 1 } } }
 };
 
 const char *mab_note_name_pc(uint8_t pc) { return k_note_pc[pc % 12u]; }
@@ -88,7 +105,6 @@ uint8_t mab_quantize_to_scale(uint8_t midi_note, uint8_t root_pc, uint8_t scale)
 {
     if (midi_note == 0u) return 0u;
     if (mab_scale_contains_pc(root_pc, scale, (uint8_t)(midi_note % 12u))) return midi_note;
-    /* Search +-1, +-2 semitones for closest in-scale note */
     for (int d = 1; d <= 3; ++d) {
         int up = (int)midi_note + d;
         if (up <= 115 && mab_scale_contains_pc(root_pc, scale, (uint8_t)(up % 12))) return (uint8_t)up;
@@ -98,7 +114,6 @@ uint8_t mab_quantize_to_scale(uint8_t midi_note, uint8_t root_pc, uint8_t scale)
     return midi_note;
 }
 
-/* Check anti-b9 rule: avoid 13-semitone (or 1-semitone mod 12) harsh clash against Mid chord tones */
 static uint8_t guard_anti_b9(uint8_t hi_note, uint8_t mid_root_pc, uint8_t mid_qual, uint8_t key_root, uint8_t scale)
 {
     if (hi_note == 0u) return 0u;
@@ -110,7 +125,7 @@ static uint8_t guard_anti_b9(uint8_t hi_note, uint8_t mid_root_pc, uint8_t mid_q
     uint8_t hpc = (uint8_t)(hi_note % 12u);
     for (int i = 0; i < 3; ++i) {
         uint8_t diff = (uint8_t)((hpc + 12u - chord_pcs[i]) % 12u);
-        if (diff == 1u) { /* Minor 9th / minor 2nd clash! Nudge up or down to nearest legal scale tone */
+        if (diff == 1u) {
             uint8_t alt = mab_quantize_to_scale((uint8_t)(hi_note + 1u), key_root, scale);
             if ((alt % 12u) != ((chord_pcs[i] + 1u) % 12u)) return alt;
             return mab_quantize_to_scale((uint8_t)(hi_note - 1u), key_root, scale);
@@ -119,259 +134,168 @@ static uint8_t guard_anti_b9(uint8_t hi_note, uint8_t mid_root_pc, uint8_t mid_q
     return hi_note;
 }
 
-/* Euclidean Bjorklund helper: returns true if step i has a hit in E(k, n) with rotation rot */
-static bool euclid_hit(uint8_t step, uint8_t k, uint8_t n, uint8_t rot)
+static uint8_t scale_degree_to_midi(uint8_t root_pc, uint8_t scale, int deg, uint8_t base_oct)
 {
-    if (n == 0u || k == 0u) return false;
-    if (k >= n) return true;
-    uint8_t s = (uint8_t)((step + rot) % n);
-    uint32_t a = ((uint32_t)s * (uint32_t)k) / (uint32_t)n;
-    uint32_t b = ((uint32_t)(s + 1u) * (uint32_t)k) / (uint32_t)n;
-    return b > a;
+    uint8_t len = k_scale_lens[scale % MAB_SCALE_COUNT];
+    int oct = (int)base_oct;
+    while (deg < 0) { deg += (int)len; oct--; }
+    while (deg >= (int)len) { deg -= (int)len; oct++; }
+    int note = (oct + 1) * 12 + (int)(root_pc % 12u) + (int)k_scale_deg[scale % MAB_SCALE_COUNT][deg];
+    if (note < 24) note = 24;
+    if (note > 108) note = 108;
+    return (uint8_t)note;
 }
 
-/* ==================== LIVE HARMONY & TONALITY ANALYZER ==================== */
-
-void mab_analyze_harmony(const mab_project_t *proj, mab_harmony_ctx_t *out_ctx)
+void mab_analyze_harmony(const mab_project_t *proj, mab_harmony_ctx_t *out)
 {
-    if (!proj || !out_ctx) return;
-    memset(out_ctx, 0, sizeof(*out_ctx));
-
+    if (!proj || !out) return;
+    memset(out, 0, sizeof(*out));
     const mab_scene_t *sc = &proj->scenes[proj->active_scene % MAB_NUM_SCENES];
-    uint32_t pc_hist[12];
-    uint32_t bar_hist[4][12];
-    memset(pc_hist, 0, sizeof(pc_hist));
-    memset(bar_hist, 0, sizeof(bar_hist));
 
-    uint32_t total_w = 0u;
-    uint8_t blen = proj->tracks[MAB_TRK_BASS].length;
-    uint8_t mlen = proj->tracks[MAB_TRK_MID].length;
-    uint8_t hlen = proj->tracks[MAB_TRK_HI].length;
-    if (blen == 0u) blen = 16u;
-    if (mlen == 0u) mlen = 16u;
-    if (hlen == 0u) hlen = 16u;
+    uint16_t hist[12];
+    memset(hist, 0, sizeof(hist));
+    uint16_t total_w = 0u;
 
-    /* Scan up to 64 steps across Bass (heaviest tonal anchor), Mid, and Hi */
     for (uint8_t s = 0u; s < MAB_MAX_STEPS; ++s) {
-        uint8_t bar = (uint8_t)((s / 16u) & 3u);
-        uint32_t beat_w = ((s & 15u) == 0u) ? 4u : (((s & 3u) == 0u) ? 2u : 1u);
-
-        const mab_mel_step_t *bs = &sc->bass[s % blen];
-        if ((bs->flags & 1u) && bs->note > 0u) {
-            uint8_t pc = (uint8_t)(bs->note % 12u);
-            uint32_t w = beat_w * 4u;
-            pc_hist[pc] += w;
-            bar_hist[bar][pc] += w;
+        if ((sc->bass[s].flags & 1u) && sc->bass[s].note > 0u) {
+            uint8_t w = ((s & 15u) == 0u) ? 5u : 2u;
+            hist[sc->bass[s].note % 12u] += w;
             total_w += w;
         }
-        const mab_mel_step_t *ms = &sc->mid[s % mlen];
-        if ((ms->flags & 1u) && ms->note > 0u) {
-            uint8_t pc = (uint8_t)(ms->note % 12u);
-            uint32_t w = beat_w * 3u;
-            pc_hist[pc] += w;
-            bar_hist[bar][pc] += w;
-            total_w += w;
+        if ((sc->mid[s].flags & 1u) && sc->mid[s].note > 0u) {
+            uint8_t r = sc->mid[s].note % 12u;
+            hist[r] += 3u;
+            hist[(r + 7u) % 12u] += 2u;
+            total_w += 5u;
         }
-        const mab_mel_step_t *hs = &sc->hi[s % hlen];
-        if ((hs->flags & 1u) && hs->note > 0u) {
-            uint8_t pc = (uint8_t)(hs->note % 12u);
-            uint32_t w = beat_w;
-            pc_hist[pc] += w;
-            bar_hist[bar][pc] += w;
-            total_w += w;
+        if ((sc->hi[s].flags & 1u) && sc->hi[s].note > 0u) {
+            hist[sc->hi[s].note % 12u] += 1u;
+            total_w += 1u;
         }
     }
 
-    /* Empty beat -> inherit project key/scale cleanly */
-    if (total_w == 0u) {
-        out_ctx->root_pc = proj->root_pc % 12u;
-        out_ctx->scale = proj->scale % MAB_SCALE_COUNT;
-        const mab_prog_t *pr = &k_progs[proj->style % MAB_STYLE_COUNT][0];
-        for (int b = 0; b < 4; ++b) {
-            out_ctx->bar_roots[b] = (uint8_t)((out_ctx->root_pc + 12u + pr->roots[b]) % 12u);
-            out_ctx->bar_qual[b] = pr->qual[b];
-        }
-        out_ctx->confidence = 0u;
-        return;
-    }
-
-    /* Correlate pitch-class histogram against all 12 roots x 7 scales */
-    int32_t best_score = -1000000;
-    uint8_t best_root = proj->root_pc % 12u;
-    uint8_t best_scale = proj->scale % MAB_SCALE_COUNT;
-
-    for (uint8_t r = 0u; r < 12u; ++r) {
-        for (uint8_t sc_id = 0u; sc_id < MAB_SCALE_COUNT; ++sc_id) {
-            uint16_t mask = k_scale_masks[sc_id];
-            int32_t score = 0;
-            for (uint8_t pc = 0u; pc < 12u; ++pc) {
-                uint8_t rel = (uint8_t)((pc + 12u - r) % 12u);
-                if (mask & (1u << rel)) {
-                    int32_t mult = (rel == 0u) ? 5 : ((rel == 7u) ? 4 : ((rel == 3u || rel == 4u) ? 3 : 2));
-                    score += (int32_t)pc_hist[pc] * mult;
-                } else {
-                    score -= (int32_t)pc_hist[pc] * 4;
+    if (total_w < 4u) {
+        out->root_pc = proj->root_pc % 12u;
+        out->scale   = proj->scale % MAB_SCALE_COUNT;
+        out->confidence = 0u;
+    } else {
+        int best_score = -10000;
+        uint8_t best_r = proj->root_pc % 12u;
+        uint8_t best_sc = proj->scale % MAB_SCALE_COUNT;
+        for (uint8_t r = 0u; r < 12u; ++r) {
+            for (uint8_t s_i = 0u; s_i < MAB_SCALE_COUNT; ++s_i) {
+                uint16_t mask = k_scale_masks[s_i];
+                int score = 0;
+                for (uint8_t pc = 0u; pc < 12u; ++pc) {
+                    uint8_t rel = (uint8_t)((pc + 12u - r) % 12u);
+                    if (mask & (1u << rel)) score += (int)hist[pc] * 3;
+                    else                    score -= (int)hist[pc] * 4;
+                }
+                score += (int)hist[r] * 2;
+                if (r == (proj->root_pc % 12u)) score += 3;
+                if (s_i == (proj->scale % MAB_SCALE_COUNT)) score += 2;
+                if (score > best_score) {
+                    best_score = score;
+                    best_r = r;
+                    best_sc = s_i;
                 }
             }
-            /* Small tie-breaker bias toward current project key/scale and 7-note Western modes */
-            if (sc_id < 4u) score += (int32_t)(total_w / 6u);
-            if (r == (proj->root_pc % 12u) && sc_id == (proj->scale % MAB_SCALE_COUNT)) {
-                score += (int32_t)(total_w / 4u);
-            }
-            if (score > best_score) {
-                best_score = score;
-                best_root = r;
-                best_scale = sc_id;
-            }
         }
+        out->root_pc = best_r;
+        out->scale   = best_sc;
+        int conf = (total_w > 0u) ? (best_score * 25 / (int)total_w) : 0;
+        out->confidence = (uint8_t)(conf < 0 ? 0 : (conf > 100 ? 100 : conf));
     }
 
-    out_ctx->root_pc = best_root;
-    out_ctx->scale = best_scale;
-    out_ctx->confidence = (uint8_t)mab_clampf((float)best_score * 25.0f / (float)(total_w + 1u), 20.0f, 100.0f);
-
-    /* Per-bar chord root & quality inference */
-    for (int b = 0; b < 4; ++b) {
-        uint32_t max_w = 0u;
-        uint8_t broot = best_root;
-        for (uint8_t pc = 0u; pc < 12u; ++pc) {
-            if (bar_hist[b][pc] > max_w) {
-                max_w = bar_hist[b][pc];
-                broot = pc;
+    for (uint8_t bar = 0u; bar < 4u; ++bar) {
+        uint8_t b_root = out->root_pc;
+        uint8_t b_qual = (out->scale == 0u || out->scale == 3u) ? 1u : 3u;
+        bool found = false;
+        for (uint8_t step = 0u; step < 16u; ++step) {
+            uint8_t idx = (uint8_t)(bar * 16u + step);
+            if ((sc->bass[idx].flags & 1u) && sc->bass[idx].note > 0u) {
+                b_root = (uint8_t)(sc->bass[idx].note % 12u);
+                found = true;
+                break;
             }
         }
-        if (max_w == 0u) {
-            broot = (b > 0) ? out_ctx->bar_roots[b - 1] : best_root;
+        if (!found) {
+            for (uint8_t step = 0u; step < 16u; ++step) {
+                uint8_t idx = (uint8_t)(bar * 16u + step);
+                if ((sc->mid[idx].flags & 1u) && sc->mid[idx].note > 0u) {
+                    b_root = (uint8_t)(sc->mid[idx].note % 12u);
+                    break;
+                }
+            }
         }
-        out_ctx->bar_roots[b] = broot;
-        /* Determine quality from scale membership of major vs minor 3rd above bar root */
-        bool has_m3 = mab_scale_contains_pc(best_root, best_scale, (uint8_t)((broot + 3u) % 12u));
-        bool has_M3 = mab_scale_contains_pc(best_root, best_scale, (uint8_t)((broot + 4u) % 12u));
-        bool has_b7 = mab_scale_contains_pc(best_root, best_scale, (uint8_t)((broot + 10u) % 12u));
-        if (has_M3 && has_b7) out_ctx->bar_qual[b] = 2u;      /* Dom7 */
-        else if (has_M3)      out_ctx->bar_qual[b] = 1u;      /* Major */
-        else if (has_m3)      out_ctx->bar_qual[b] = 0u;      /* Minor */
-        else                  out_ctx->bar_qual[b] = 3u;      /* Sus2 */
+        out->bar_roots[bar] = b_root;
+        out->bar_qual[bar]  = b_qual;
     }
 }
 
-/* ==================== PATTERN GENERATORS PER TRACK ==================== */
-
-static void build_drums_pattern(mab_scene_t *sc, uint8_t len, mab_style_t style, uint8_t chaos, uint32_t *rng)
+static void build_drum_pattern(mab_scene_t *sc, mab_style_t style, uint8_t chaos, uint8_t len, uint32_t *rng)
 {
     memset(sc->drums, 0, sizeof(sc->drums));
     float c = (float)chaos * 0.01f;
-    uint8_t euclid_k = (uint8_t)(3u + (mab_rng_next(rng) % 5u));
-    uint8_t euclid_rot = (uint8_t)(mab_rng_next(rng) % 8u);
+    uint8_t var = (uint8_t)(mab_rng_next(rng) % 4u);
 
     for (uint8_t s = 0u; s < MAB_MAX_STEPS; ++s) {
-        uint8_t p = s & 15u;
+        uint8_t p   = s & 15u;
         uint8_t bar = (uint8_t)((s / 16u) & 3u);
-        uint8_t mask = 0u;
-        uint8_t acc = 0u;
-        uint8_t vel = 96u;
-        int8_t micro = 0;
+        uint8_t mask  = 0u;
+        uint8_t acc   = 0u;
+        uint8_t vel   = 62u;
+        int8_t  micro = 0;
 
-        /* Canonical Hip-Hop recipes per style */
-        switch (style) {
-        case MAB_STYLE_WESTCOAST:
-            /* 94 West Coast: punchy kick 1, 7/8, 11; layered snare+clap on 5 & 13 */
-            if (p == 0u || p == 10u) { mask |= MAB_DRUM_BIT_KICK; acc |= MAB_DRUM_BIT_KICK; }
-            if (p == 7u && (bar & 1u)) mask |= MAB_DRUM_BIT_KICK;
-            if (p == 8u && (bar & 1u)) { mask |= MAB_DRUM_BIT_RIM; }
-            if ((p & 1u) == 0u) mask |= MAB_DRUM_BIT_CH;
-            if (p == 14u) mask |= MAB_DRUM_BIT_OH;
-            if (p == 2u || p == 6u || p == 14u) { if (mab_rng_unif(rng) < 0.35f + 0.35f * c) mask |= MAB_DRUM_BIT_RIM; }
+        switch ((uint8_t)style) {
+        case 0u: /* SPACE AMB: Subtle cosmic heartbeat + soft distant shimmer */
+            if (p == 0u && (bar & 1u) == 0u) { mask |= MAB_DRUM_BIT_KICK; vel = 56u; }
+            if (p == 10u && (var != 0u || (bar & 1u))) { mask |= MAB_DRUM_BIT_RIM; vel = 44u; micro = 4; }
+            if (p == 6u && mab_rng_unif(rng) < (0.35f + 0.25f * c)) { mask |= MAB_DRUM_BIT_CH; vel = 38u; micro = 3; }
             break;
 
-        case MAB_STYLE_BOOMBAP:
-            /* Golden Era Boom-Bap: syncopated kick + heavy 2/4 snare + ghost notes */
-            if (p == 0u || p == 10u || (p == 7u && mab_rng_unif(rng) < 0.65f)) { mask |= MAB_DRUM_BIT_KICK; if (p == 0u) acc |= MAB_DRUM_BIT_KICK; }
-            if (p == 12u && (bar == 1u || bar == 3u)) { mask |= MAB_DRUM_BIT_OH; }
-            if ((p == 9u || p == 15u) && mab_rng_unif(rng) < 0.30f + 0.45f * c) { mask |= MAB_DRUM_BIT_SNARE; vel = 48u; }
-            if ((p & 1u) == 0u) mask |= MAB_DRUM_BIT_CH;
-            if (p == 14u && (bar == 1u || bar == 3u)) mask |= MAB_DRUM_BIT_OH;
+        case 1u: /* DARK DRN: Near-beatless tectonic low throb every 2 bars */
+            if (p == 0u && bar == 0u) { mask |= MAB_DRUM_BIT_KICK; vel = 64u; }
+            if (p == 12u && bar == 2u) { mask |= MAB_DRUM_BIT_RIM; vel = 36u; micro = 5; }
             break;
 
-        case MAB_STYLE_JAZZHOP:
-            if (p == 0u || p == 8u || (p == 11u && mab_rng_unif(rng) < 0.6f)) mask |= MAB_DRUM_BIT_KICK;
-            if (p == 12u && (bar == 1u || bar == 3u)) { mask |= MAB_DRUM_BIT_OH; }
-            if (p == 0u || p == 4u || p == 6u || p == 8u || p == 12u || p == 14u) mask |= MAB_DRUM_BIT_CH;
-            if (p == 14u) mask |= MAB_DRUM_BIT_OH;
-            if (p == 7u || p == 15u) { if (mab_rng_unif(rng) < 0.40f + 0.35f * c) mask |= MAB_DRUM_BIT_RIM; }
+        case 2u: /* TAPE ETH: Gentle Ambient Dub pulse (deep soft kick + muted rim) */
+            if (p == 0u || (p == 10u && (bar & 1u))) { mask |= MAB_DRUM_BIT_KICK; vel = 76u; }
+            if (p == 8u) { mask |= MAB_DRUM_BIT_RIM; vel = 62u; micro = 3; }
+            if ((p & 3u) == 2u) { mask |= MAB_DRUM_BIT_CH; vel = 46u; micro = 3; }
             break;
 
-        case MAB_STYLE_LOFI:
-            if (p == 0u || p == 7u || p == 10u) mask |= MAB_DRUM_BIT_KICK;
-            if (p == 4u || p == 12u) { mask |= MAB_DRUM_BIT_SNARE; micro = 4; }
-            if ((p & 1u) == 0u && mab_rng_unif(rng) < 0.85f) mask |= MAB_DRUM_BIT_CH;
-            if (p == 15u && bar == 3u) mask |= MAB_DRUM_BIT_RIM;
+        case 3u: /* BIOLUM: Organic woodland droplets & soft bamboo clicks (Euclidean 5/16) */
+            if (((p * 5u) % 16u) < 5u && (p != 0u || (bar & 1u) == 0u)) {
+                mask |= (p & 1u) ? MAB_DRUM_BIT_CH : MAB_DRUM_BIT_RIM;
+                vel = (uint8_t)(42u + (p & 3u) * 6u);
+                micro = (int8_t)((p & 1u) ? 4 : 1);
+            }
+            if (p == 0u && bar == 0u) { mask |= MAB_DRUM_BIT_KICK; vel = 58u; }
             break;
 
-        case MAB_STYLE_TRAP:
-            /* Half-time: Snare+Clap on beat 3 (step 8); rapid hats & skip kicks */
-            if (p == 0u || p == 6u || (p == 10u && mab_rng_unif(rng) < 0.75f)) { mask |= MAB_DRUM_BIT_KICK; acc |= MAB_DRUM_BIT_KICK; }
-            if (p == 8u) { mask |= (MAB_DRUM_BIT_SNARE | MAB_DRUM_BIT_CLAP); acc |= MAB_DRUM_BIT_SNARE; }
-            if (p == 14u && c > 0.35f && mab_rng_unif(rng) < c) mask |= MAB_DRUM_BIT_RIM;
-            mask |= MAB_DRUM_BIT_CH; /* continuous 16th hats */
-            if (p == 12u && mab_rng_unif(rng) < 0.55f) { mask &= (uint8_t)~MAB_DRUM_BIT_CH; mask |= MAB_DRUM_BIT_OH; }
+        case 4u: /* ARCTIC: Ultra-sparse crystalline clicks (mostly silent!) */
+            if (p == 4u && (bar == 0u || bar == 2u)) { mask |= MAB_DRUM_BIT_RIM; vel = 42u; micro = 4; }
+            if (p == 14u && bar == 3u) { mask |= MAB_DRUM_BIT_OH; vel = 38u; }
             break;
 
-        default: /* MAB_STYLE_RAGGADUB (Tresillo 3+3+2 Dembow) */
-            if (p == 0u || p == 4u || p == 8u || p == 12u) { mask |= MAB_DRUM_BIT_KICK; acc |= MAB_DRUM_BIT_KICK; }
-            if (p == 3u || p == 6u || p == 11u || p == 14u) { mask |= MAB_DRUM_BIT_RIM; acc |= MAB_DRUM_BIT_RIM; }
-            if (p == 4u || p == 12u) mask |= MAB_DRUM_BIT_CLAP;
-            if ((p & 1u) == 0u) mask |= MAB_DRUM_BIT_CH;
+        default: /* 5: BERLIN — Hypnotic Tangerine Dream muted modular pulse! */
+            if (p == 0u || p == 8u) { mask |= MAB_DRUM_BIT_KICK; vel = 78u; }
+            if ((p & 1u) == 0u) { mask |= MAB_DRUM_BIT_CH; vel = ((p & 3u) == 0u) ? 62u : 46u; }
+            if (p == 4u || p == 12u) { mask |= MAB_DRUM_BIT_RIM; vel = 58u; micro = 1; }
             break;
         }
 
-        /* CAOS-controlled musical surprises (syncopated pickups, Euclidean rim/perc, turnaround fills) */
-        if (c > 0.12f) {
-            if ((p == 3u || p == 13u || p == 14u) && mab_rng_unif(rng) < c * 0.32f) {
-                mask |= MAB_DRUM_BIT_KICK;
-            }
-            if (c > 0.45f && euclid_hit(p, euclid_k, 16u, euclid_rot) && mab_rng_unif(rng) < (c - 0.30f) * 0.65f) {
-                mask |= MAB_DRUM_BIT_RIM;
-            }
-            if (bar == 3u && p >= 13u && mab_rng_unif(rng) < c * 0.55f) {
-                mask |= (p == 15u ? MAB_DRUM_BIT_SNARE : MAB_DRUM_BIT_CLAP);
-            }
-            /* Subtle velocity humanization (never robotic) */
-            int dv = (int)(mab_rng_gauss_approx(rng) * (6.0f + 16.0f * c));
+        if (mask != 0u && c > 0.15f) {
+            int dv = (int)(mab_rng_gauss_approx(rng) * (4.0f + 8.0f * c));
             int nv = (int)vel + dv;
-            vel = (uint8_t)(nv < 42 ? 42 : (nv > 125 ? 125 : nv));
+            vel = (uint8_t)(nv < 28 ? 28 : (nv > 102 ? 102 : nv));
         }
 
-        sc->drums[s].mask = mask;
-        sc->drums[s].vel = vel;
+        sc->drums[s].mask        = mask;
+        sc->drums[s].vel         = vel;
         sc->drums[s].accent_mask = acc;
-        sc->drums[s].micro = micro;
-    }
-    /* 4-Bar Musical Drum Evolution: Bar-2 subtle ghost pickup + Bar-4 dynamic turnaround fill! */
-    {
-        uint8_t fill_type = (uint8_t)(mab_rng_next(rng) % 4u);
-        /* Bar 2 (steps 16..31) subtle answer ghost */
-        if (sc->drums[30].mask == 0u && mab_rng_unif(rng) < (0.55f + 0.30f * c)) {
-            sc->drums[30].mask |= MAB_DRUM_BIT_RIM;
-            sc->drums[30].vel = 66u;
-        }
-        /* Bar 4 (steps 60..63) dynamic turnaround fill with ascending velocity ramp! */
-        if (fill_type == 0u) {
-            sc->drums[61].mask |= MAB_DRUM_BIT_SNARE; sc->drums[61].vel = 72u;
-            sc->drums[62].mask |= MAB_DRUM_BIT_SNARE; sc->drums[62].vel = 94u;
-            sc->drums[63].mask |= (MAB_DRUM_BIT_SNARE | MAB_DRUM_BIT_CLAP); sc->drums[63].vel = 116u;
-        } else if (fill_type == 1u) {
-            sc->drums[60].mask |= MAB_DRUM_BIT_RIM; sc->drums[60].vel = 84u;
-            sc->drums[62].mask |= MAB_DRUM_BIT_CLAP; sc->drums[62].vel = 104u;
-            sc->drums[63].mask |= MAB_DRUM_BIT_OH; sc->drums[63].vel = 92u;
-        } else if (fill_type == 2u) {
-            sc->drums[62].mask |= MAB_DRUM_BIT_KICK; sc->drums[62].vel = 96u;
-            sc->drums[63].mask |= MAB_DRUM_BIT_RIM; sc->drums[63].vel = 108u;
-        } else {
-            sc->drums[61].mask |= MAB_DRUM_BIT_CH; sc->drums[61].vel = 76u;
-            sc->drums[62].mask |= MAB_DRUM_BIT_OH; sc->drums[62].vel = 98u;
-            sc->drums[63].mask |= MAB_DRUM_BIT_SNARE; sc->drums[63].vel = 112u;
-        }
+        sc->drums[s].micro       = micro;
     }
     (void)len;
 }
@@ -381,51 +305,54 @@ static void build_bass_pattern(mab_scene_t *sc, const mab_harmony_ctx_t *h, mab_
     memset(sc->bass, 0, sizeof(sc->bass));
     float c = (float)chaos * 0.01f;
 
-    for (uint8_t s = 0u; s < MAB_MAX_STEPS; ++s) {
-        uint8_t p = s & 15u;
-        uint8_t bar = (uint8_t)((s / 16u) & 3u);
+    /* Berlin School 8-step hypnotic analog octave bassline */
+    static const int8_t k_berlin_seq[4][8] = {
+        { 0, 0, 12, 0, 7, 0, 10, 0 },
+        { 0, 12, 0, 7, 0, 12, 5, 7 },
+        { 0, 0, 7, 12, 0, 0, 10, 7 },
+        { 0, 7, 12, 7, 0, 5, 7, 10 }
+    };
+    uint8_t bpat = (uint8_t)(mab_rng_next(rng) % 4u);
+
+    for (uint8_t bar = 0u; bar < 4u; ++bar) {
         uint8_t broot = h->bar_roots[bar] % 12u;
-        uint8_t base_midi = (uint8_t)(24u + broot); /* C1..B1 */
-        if (base_midi < 28u) base_midi = (uint8_t)(base_midi + 12u); /* Keep solid E1..Eb2 sub weight */
+        uint8_t base_midi = (uint8_t)(24u + broot);
+        if (base_midi < 28u) base_midi = (uint8_t)(base_midi + 12u);
 
-        /* Kick-Bass Interlock: anchor strongly onto Kick hits & downbeats */
-        bool kick_hit = (sc->drums[s].mask & MAB_DRUM_BIT_KICK) != 0u;
-        bool place = false;
-        if (p == 0u) place = true;
-        else if (kick_hit && mab_rng_unif(rng) < (0.88f - 0.20f * c)) place = true;
-        else if ((p == 6u || p == 10u || p == 14u) && mab_rng_unif(rng) < (0.18f + 0.48f * c)) place = true;
-        else if (style == MAB_STYLE_JAZZHOP && (p & 3u) == 0u) place = true; /* Walking bass! */
-
-        if (!place) continue;
-
-        uint8_t note = base_midi;
-        bool slide = false;
-        uint8_t glen = (style == MAB_STYLE_TRAP) ? 4u : 2u;
-
-        if (p == 0u) {
-            note = base_midi; /* Always anchor root on beat 1 */
-        } else if (p >= 12u && mab_rng_unif(rng) < 0.35f + 0.45f * c) {
-            /* Turnaround pickup: 5th, b7, or octave jump/slide */
-            uint32_t r = mab_rng_next(rng) % 4u;
-            if (r == 0u) note = (uint8_t)(base_midi + 7u);
-            else if (r == 1u) note = (uint8_t)(base_midi + 12u);
-            else if (r == 2u) note = mab_quantize_to_scale((uint8_t)(base_midi + 10u), h->root_pc, h->scale);
-            else note = mab_quantize_to_scale((uint8_t)(base_midi + 3u), h->root_pc, h->scale);
-            if (mab_rng_unif(rng) < 0.30f + 0.45f * c) slide = true;
-        } else if (mab_rng_unif(rng) < 0.20f + 0.50f * c) {
-            /* Passing / 5th / 3rd within detected scale */
-            int8_t iv = (mab_rng_next(rng) & 1u) ? 7 : ((h->bar_qual[bar] == 1u || h->bar_qual[bar] == 2u) ? 4 : 3);
-            note = mab_quantize_to_scale((uint8_t)((int)base_midi + iv), h->root_pc, h->scale);
-            if (style == MAB_STYLE_WESTCOAST || style == MAB_STYLE_TRAP) {
-                if (mab_rng_unif(rng) < 0.25f + 0.35f * c) slide = true;
+        if ((uint8_t)style == 5u) { /* BERLIN: Hypnotic driving 8th-note modular bass! */
+            for (uint8_t p = 0u; p < 16u; p += 2u) {
+                uint8_t s = (uint8_t)(bar * 16u + p);
+                int8_t iv = k_berlin_seq[bpat][(p >> 1) & 7u];
+                uint8_t note = mab_quantize_to_scale((uint8_t)(base_midi + iv), h->root_pc, h->scale);
+                while (note > 48u) note = (uint8_t)(note - 12u);
+                sc->bass[s].note     = note;
+                sc->bass[s].vel      = (uint8_t)((p == 0u || p == 8u) ? 98u : 82u);
+                sc->bass[s].flags    = (uint8_t)(1u | (p == 0u ? 4u : 0u));
+                sc->bass[s].gate_len = 2u;
+            }
+        } else if ((uint8_t)style == 1u) { /* DARK DRN: Deep continuous pedal sub drone */
+            uint8_t s = (uint8_t)(bar * 16u);
+            sc->bass[s].note     = base_midi;
+            sc->bass[s].vel      = 96u;
+            sc->bass[s].flags    = (uint8_t)(1u | (bar > 0u ? 2u : 0u)); /* Smooth legato glide */
+            sc->bass[s].gate_len = 16u;
+        } else { /* SPACE AMB / TAPE ETH / BIOLUM / ARCTIC: Long warm breathing bass tones */
+            uint8_t s = (uint8_t)(bar * 16u);
+            sc->bass[s].note     = base_midi;
+            sc->bass[s].vel      = 92u;
+            sc->bass[s].flags    = 1u;
+            sc->bass[s].gate_len = 14u;
+            /* Occasional soft fifth or octave swell on beat 3 (step 8 or 10) */
+            if ((uint8_t)style == 2u || mab_rng_unif(rng) < (0.30f + 0.30f * c)) {
+                uint8_t s2 = (uint8_t)(bar * 16u + ((uint8_t)style == 2u ? 10u : 8u));
+                uint8_t n2 = mab_quantize_to_scale((uint8_t)(base_midi + 7u), h->root_pc, h->scale);
+                while (n2 > 48u) n2 = (uint8_t)(n2 - 12u);
+                sc->bass[s2].note     = n2;
+                sc->bass[s2].vel      = 78u;
+                sc->bass[s2].flags    = (uint8_t)(1u | 2u); /* Soft glide */
+                sc->bass[s2].gate_len = 6u;
             }
         }
-
-        if (note > 46u) note = (uint8_t)(note - 12u);
-        sc->bass[s].note = note;
-        sc->bass[s].vel = (uint8_t)(98u + (p == 0u ? 18u : 0u));
-        sc->bass[s].flags = (uint8_t)(1u | (slide ? 2u : 0u) | (p == 0u ? 4u : 0u));
-        sc->bass[s].gate_len = glen;
     }
 }
 
@@ -433,75 +360,34 @@ static void build_mid_pattern(mab_scene_t *sc, const mab_harmony_ctx_t *h, mab_s
 {
     memset(sc->mid, 0, sizeof(sc->mid));
     float c = (float)chaos * 0.01f;
-    uint8_t arch = (uint8_t)(mab_rng_next(rng) % 3u);
 
     for (uint8_t bar = 0u; bar < 4u; ++bar) {
         uint8_t broot = h->bar_roots[bar] % 12u;
-        uint8_t qual = h->bar_qual[bar];
-        /* LIL Guard: Mid chords sit cleanly in C3..B3 (48..59) */
+        uint8_t qual  = h->bar_qual[bar];
         uint8_t root_midi = (uint8_t)(48u + broot);
 
-        /* Alternate Bill Evans Rootless Type A/B across bars for minimal L1 voice-leading! */
-        uint8_t voicing = MAB_CHORD_MIN7_A;
-        if (qual == 1u) voicing = MAB_CHORD_MAJ7_A;
-        else if (qual == 2u) voicing = MAB_CHORD_DOM9;
-        else if (qual == 3u) voicing = MAB_CHORD_SUS2;
-        else voicing = (bar & 1u) ? MAB_CHORD_MIN7_B : MAB_CHORD_MIN7_A;
-        if ((style == MAB_STYLE_JAZZHOP || style == MAB_STYLE_BOOMBAP) && (bar == 2u) && c > 0.25f) {
-            voicing = MAB_CHORD_QUARTAL;
-        }
+        /* Open low-dissonance voicings: SUS2, MAJ7, MIN7 (R-AMBIENT-drift) */
+        uint8_t voicing = MAB_CHORD_SUS2;
+        if (qual == 0u)      voicing = (bar & 1u) ? MAB_CHORD_MIN7_B : MAB_CHORD_MIN7_A;
+        else if (qual == 1u) voicing = MAB_CHORD_MAJ7_A;
+        else                 voicing = MAB_CHORD_SUS2;
 
-        for (uint8_t p = 0u; p < 16u; ++p) {
-            uint8_t s = (uint8_t)(bar * 16u + p);
-            bool hit = false;
-            uint8_t glen = 4u;
-
-            if (style == MAB_STYLE_RAGGADUB) {
-                /* Classic offbeat skank on & of 1, 2, 3, 4 (steps 2, 6, 10, 14) */
-                hit = (p == 2u || p == 6u || p == 10u || p == 14u);
-                if (arch == 1u && bar == 3u && p == 14u) hit = false;
-                glen = 1u;
-            } else if (style == MAB_STYLE_WESTCOAST) {
-                /* Funky G-Funk clav/brass stabs */
-                if (arch == 0u)      hit = (p == 0u || p == 6u || (p == 14u && (bar & 1u)));
-                else if (arch == 1u) hit = (p == 0u || p == 3u || p == 10u);
-                else                 hit = (p == 2u || p == 6u || p == 12u);
-                glen = 14u;
-            } else if (style == MAB_STYLE_BOOMBAP) {
-                /* Dusty chopped jazz-sample stabs with 2-bar call-and-response */
-                if (arch == 0u)      hit = ((bar & 1u) == 0u) ? (p == 0u || p == 6u) : (p == 2u || p == 11u);
-                else if (arch == 1u) hit = (p == 0u || p == 4u || (p == 10u && mab_rng_unif(rng) < 0.65f));
-                else                 hit = (p == 0u || p == 3u || p == 8u || (p == 12u && (bar & 1u)));
-                glen = 14u;
-            } else if (style == MAB_STYLE_TRAP) {
-                /* Dark cinematic pads or ominous brass hits */
-                if (arch == 0u)      { hit = (p == 0u); glen = 12u; }
-                else if (arch == 1u) { hit = (p == 0u || p == 6u || p == 12u); glen = 3u; }
-                else                 { hit = (p == 0u) || (p == 10u && (bar & 1u)); glen = 7u; }
-            } else if (style == MAB_STYLE_JAZZHOP) {
-                /* Neo-Soul Rhodes comps with anticipated turnarounds */
-                if (arch == 0u)      hit = (p == 0u || p == 10u || (p == 14u && (bar & 1u)));
-                else if (arch == 1u) hit = (p == 0u || p == 6u || p == 12u);
-                else                 hit = (p == 2u || p == 8u || p == 14u);
-                glen = 14u;
-            } else { /* LOFI */
-                if (arch == 0u)      { hit = (p == 0u || p == 8u); glen = 7u; }
-                else if (arch == 1u) { hit = (p == 0u || (p == 10u && mab_rng_unif(rng) < 0.60f)); glen = 6u; }
-                else                 { hit = (p == 0u); glen = 11u; }
+        if ((uint8_t)style == 5u) { /* BERLIN: Lush sustained pad on bar 0 & 2 */
+            if ((bar & 1u) == 0u) {
+                uint8_t s = (uint8_t)(bar * 16u);
+                sc->mid[s].note     = root_midi;
+                sc->mid[s].vel      = 84u;
+                sc->mid[s].flags    = (uint8_t)(1u | ((voicing & 0x0Fu) << 4));
+                sc->mid[s].gate_len = 16u;
             }
-
-            /* CAOS rhythmic stab syncopation */
-            if (!hit && (p == 3u || p == 14u) && mab_rng_unif(rng) < c * 0.28f) {
-                hit = true;
-                glen = 2u;
-            }
-
-            if (hit) {
-                sc->mid[s].note = root_midi;
-                sc->mid[s].vel = (uint8_t)(76u + (p == 0u ? 16u : 0u));
-                sc->mid[s].flags = (uint8_t)(1u | ((voicing & 0x0Fu) << 4));
-                sc->mid[s].gate_len = glen;
-            }
+        } else {
+            /* Offset chord entry gently for organic bloom (step 0 or step 2/4 on odd bars) */
+            uint8_t offset = ((bar & 1u) && mab_rng_unif(rng) < (0.35f + 0.30f * c)) ? 2u : 0u;
+            uint8_t s = (uint8_t)(bar * 16u + offset);
+            sc->mid[s].note     = root_midi;
+            sc->mid[s].vel      = (uint8_t)(76u + (bar == 0u ? 8u : 0u));
+            sc->mid[s].flags    = (uint8_t)(1u | ((voicing & 0x0Fu) << 4));
+            sc->mid[s].gate_len = (uint8_t)(15u - offset);
         }
     }
 }
@@ -510,292 +396,205 @@ static void build_hi_pattern(mab_scene_t *sc, const mab_harmony_ctx_t *h, mab_st
 {
     memset(sc->hi, 0, sizeof(sc->hi));
     float c = (float)chaos * 0.01f;
-    uint8_t slen = k_scale_lens[h->scale % MAB_SCALE_COUNT];
-    uint8_t arch = (uint8_t)(mab_rng_next(rng) % 3u);
 
-    /* Build a memorable 6-note motif with style-authentic interval leaps (not just +/-1!) */
-    int8_t motif_deg[6];
-    motif_deg[0] = (int8_t)(mab_rng_next(rng) % slen);
-    for (int i = 1; i < 6; ++i) {
-        int step = (int)(mab_rng_next(rng) % 5u) - 2; /* -2..+2 */
-        if (style == MAB_STYLE_WESTCOAST || style == MAB_STYLE_TRAP) {
-            /* Wider 4th/5th/octave-feeling leaps */
-            if ((mab_rng_next(rng) & 1u) == 0u) step = (step >= 0) ? 2 : -2;
-        }
-        if (step == 0 && (mab_rng_next(rng) & 1u)) step = 1;
-        int d = (int)motif_deg[i - 1] + step;
-        while (d < 0) d += (int)slen;
-        motif_deg[i] = (int8_t)(d % (int)slen);
-    }
+    /* R-AMBIENT-minimum_gap: Sparse crystalline chime slots (min 4..6 steps gap!) */
+    static const uint16_t k_amb_rhy[8] = {
+        0x0401u, 0x1010u, 0x0204u, 0x4001u,
+        0x0802u, 0x2008u, 0x0100u, 0x1004u
+    };
+    /* Berlin School hypnotic 12-step & 8-step modular arpeggio shapes */
+    static const int8_t k_berlin_arp[4][8] = {
+        { 0, 2, 4, 6, 4, 2, 4, 1 },
+        { 0, 4, 2, 5, 4, 7, 5, 2 },
+        { 4, 2, 0, 2, 4, 6, 4, 2 },
+        { 0, 1, 4, 5, 7, 5, 4, 2 }
+    };
+    static const int8_t k_contours[6][4] = {
+        { 0, 2, 4, 2 }, { 4, 2, 0, 4 }, { 0, 4, 6, 4 },
+        { 2, 4, 1, 0 }, { 5, 4, 2, 0 }, { 0, 3, 2, 4 }
+    };
 
-    /* Style-distinct rhythmic placements that interlock in call-and-response with MID */
-    uint8_t phrase_steps[6] = { 4u, 7u, 10u, 14u, 2u, 12u };
-    uint8_t n_pts = 4u;
-    if (style == MAB_STYLE_WESTCOAST) {
-        if (arch == 0u)      { phrase_steps[0]=2u; phrase_steps[1]=5u; phrase_steps[2]=8u;  phrase_steps[3]=11u; phrase_steps[4]=14u; n_pts=5u; }
-        else if (arch == 1u) { phrase_steps[0]=1u; phrase_steps[1]=4u; phrase_steps[2]=7u;  phrase_steps[3]=10u; phrase_steps[4]=13u; n_pts=5u; }
-        else                 { phrase_steps[0]=4u; phrase_steps[1]=6u; phrase_steps[2]=11u; phrase_steps[3]=14u; n_pts=4u; }
-    } else if (style == MAB_STYLE_BOOMBAP) {
-        if (arch == 0u)      { phrase_steps[0]=4u; phrase_steps[1]=7u; phrase_steps[2]=10u; phrase_steps[3]=14u; n_pts=4u; }
-        else if (arch == 1u) { phrase_steps[0]=3u; phrase_steps[1]=8u; phrase_steps[2]=11u; phrase_steps[3]=15u; n_pts=4u; }
-        else                 { phrase_steps[0]=2u; phrase_steps[1]=9u; phrase_steps[2]=12u; phrase_steps[3]=14u; n_pts=4u; }
-    } else if (style == MAB_STYLE_JAZZHOP) {
-        if (arch == 0u)      { phrase_steps[0]=2u; phrase_steps[1]=4u; phrase_steps[2]=6u;  phrase_steps[3]=9u;  phrase_steps[4]=11u; phrase_steps[5]=14u; n_pts=6u; }
-        else if (arch == 1u) { phrase_steps[0]=0u; phrase_steps[1]=3u; phrase_steps[2]=5u;  phrase_steps[3]=7u;  phrase_steps[4]=10u; phrase_steps[5]=13u; n_pts=6u; }
-        else                 { phrase_steps[0]=4u; phrase_steps[1]=6u; phrase_steps[2]=11u; phrase_steps[3]=13u; phrase_steps[4]=15u; n_pts=5u; }
-    } else if (style == MAB_STYLE_TRAP) {
-        if (arch == 0u)      { phrase_steps[0]=0u; phrase_steps[1]=3u; phrase_steps[2]=6u;  phrase_steps[3]=9u;  phrase_steps[4]=12u; phrase_steps[5]=14u; n_pts=6u; }
-        else if (arch == 1u) { phrase_steps[0]=2u; phrase_steps[1]=5u; phrase_steps[2]=8u;  phrase_steps[3]=12u; phrase_steps[4]=15u; n_pts=5u; }
-        else                 { phrase_steps[0]=0u; phrase_steps[1]=4u; phrase_steps[2]=7u;  phrase_steps[3]=10u; n_pts=4u; }
-    } else if (style == MAB_STYLE_RAGGADUB) {
-        phrase_steps[0]=4u; phrase_steps[1]=11u; phrase_steps[2]=14u; n_pts=3u;
-    } else { /* LOFI */
-        if (arch == 0u)      { phrase_steps[0]=3u; phrase_steps[1]=7u; phrase_steps[2]=12u; n_pts=3u; }
-        else if (arch == 1u) { phrase_steps[0]=4u; phrase_steps[1]=10u; phrase_steps[2]=14u; n_pts=3u; }
-        else                 { phrase_steps[0]=2u; phrase_steps[1]=6u; phrase_steps[2]=11u; phrase_steps[3]=15u; n_pts=4u; }
-    }
-
-    uint8_t base_oct = 60u; /* Warm C4..D5 ambient register (zero shrill high fatigue) */ /* C6..B6 vs C5..B5 */
+    uint8_t rhy_i = (uint8_t)(mab_rng_next(rng) % 8u);
+    uint8_t cnt_i = (uint8_t)(mab_rng_next(rng) % 6u);
+    uint8_t barp  = (uint8_t)(mab_rng_next(rng) % 4u);
+    uint8_t last_step = 200u;
 
     for (uint8_t bar = 0u; bar < 4u; ++bar) {
         uint8_t broot = h->bar_roots[bar] % 12u;
-        uint8_t bqual = h->bar_qual[bar];
-        /* Bar 1 & 3 answer bar 0 & 2 in call-and-response */
-        bool answer_bar = (bar == 1u || bar == 3u);
+        uint8_t qual  = h->bar_qual[bar];
+        uint16_t rmask = k_amb_rhy[(rhy_i + bar) % 8u];
 
-        for (uint8_t i = 0u; i < n_pts; ++i) {
-            float prob = (i == 0u) ? 0.78f : (0.45f + 0.42f * c);
-            if (style == MAB_STYLE_RAGGADUB && answer_bar) prob *= 0.65f;
-            if (mab_rng_unif(rng) > prob) continue;
+        if ((uint8_t)style == 5u) { /* BERLIN: Hypnotic continuous 16th/8th modular sequence! */
+            for (uint8_t p = 0u; p < 16u; p += 2u) {
+                uint8_t s = (uint8_t)(bar * 16u + p);
+                int deg = k_berlin_arp[barp][((p >> 1) + bar * 2u) & 7u];
+                uint8_t note = scale_degree_to_midi(h->root_pc, h->scale, deg, 4u);
+                note = guard_anti_b9(note, broot, qual, h->root_pc, h->scale);
+                while (note < 60u) note = (uint8_t)(note + 12u);
+                while (note > 84u) note = (uint8_t)(note - 12u);
+                sc->hi[s].note     = note;
+                sc->hi[s].vel      = (uint8_t)((p == 0u || p == 8u) ? 92u : 74u);
+                sc->hi[s].flags    = 1u;
+                sc->hi[s].gate_len = 2u;
+            }
+            continue;
+        }
 
-            uint8_t p = phrase_steps[i];
-            /* Avoid landing directly on MID step 0 unless Trap/Jazz run */
-            if (p == 0u && style != MAB_STYLE_TRAP && style != MAB_STYLE_JAZZHOP) p = 2u;
+        uint8_t min_gap = ((uint8_t)style == 1u || (uint8_t)style == 4u) ? 8u : 5u;
+        uint8_t phrase_i = 0u;
+
+        for (uint8_t p = 0u; p < 16u; ++p) {
             uint8_t s = (uint8_t)(bar * 16u + p);
+            if (((rmask >> p) & 1u) == 0u) continue;
+            /* Enforce R-AMBIENT-minimum_gap so sparse chimes always have air & reverb tail! */
+            if (last_step != 200u && (uint8_t)(s - last_step) < min_gap) continue;
+            if ((uint8_t)style == 1u && (bar & 1u) == 1u && mab_rng_unif(rng) > 0.35f) continue;
 
-            int m_idx = answer_bar ? ((int)n_pts - 1 - (int)i) : (int)i;
-            if (m_idx < 0) m_idx = 0;
-            uint8_t deg = (uint8_t)((motif_deg[m_idx % 6] + (bar == 2u ? 2 : 0)) % slen);
-            uint8_t iv = k_scale_deg[h->scale % MAB_SCALE_COUNT][deg];
-            uint8_t note = (uint8_t)(base_oct + ((h->root_pc + iv) % 12u));
-            if (answer_bar && base_oct == 72u && mab_rng_unif(rng) < 0.42f + 0.30f * c) {
-                note = (uint8_t)(note + 12u);
-            }
+            int deg = k_contours[cnt_i][(phrase_i + bar) & 3u];
+            if (mab_rng_unif(rng) < 0.25f * c) deg += 2;
+            uint8_t oct = ((uint8_t)style == 4u) ? 5u : 4u;
+            uint8_t note = scale_degree_to_midi(h->root_pc, h->scale, deg, oct);
+            note = guard_anti_b9(note, broot, qual, h->root_pc, h->scale);
+            while (note < 62u) note = (uint8_t)(note + 12u);
+            while (note > 88u) note = (uint8_t)(note - 12u);
 
-            /* Cadential resolution on bar 3 final phrase note -> root or 5th */
-            if (bar == 3u && i + 1u == n_pts) {
-                note = (uint8_t)(base_oct + ((h->root_pc + ((mab_rng_next(rng) & 1u) ? 0u : 7u)) % 12u));
-            }
-
-            /* Anti-b9 guard against Mid chord */
-            note = guard_anti_b9(note, broot, bqual, h->root_pc, h->scale);
-            while (note > 74u) note = (uint8_t)(note - 12u);
-
-            bool slide = (style == MAB_STYLE_WESTCOAST || style == MAB_STYLE_JAZZHOP) && (i > 0u) && (mab_rng_unif(rng) < 0.50f);
-            sc->hi[s].note = note;
-            sc->hi[s].vel = (uint8_t)(74u + (i == 0u ? 18u : 0u));
-            sc->hi[s].flags = (uint8_t)(1u | (slide ? 2u : 0u));
-            sc->hi[s].gate_len = (style == MAB_STYLE_WESTCOAST) ? 4u : ((style == MAB_STYLE_TRAP) ? 2u : 3u);
+            sc->hi[s].note     = note;
+            sc->hi[s].vel      = (uint8_t)(64u + (uint8_t)(mab_rng_next(rng) % 24u));
+            sc->hi[s].flags    = 1u;
+            sc->hi[s].gate_len = (uint8_t)(6u + (uint8_t)(mab_rng_next(rng) % 4u));
+            last_step = s;
+            phrase_i++;
         }
     }
-}
-
-/* ==================== PUBLIC GENERATIVE & MUTATION API ==================== */
-
-void mab_gen_full_beat(mab_project_t *proj, uint32_t *rng)
-{
-    if (!proj || !rng) return;
-
-    float c = (float)proj->chaos * 0.01f;
-    /* Choose coherent Hip-Hop style + key + scale */
-    if (c > 0.35f) {
-        proj->style = (uint8_t)(mab_rng_next(rng) % MAB_STYLE_COUNT);
-    }
-    mab_style_t st = (mab_style_t)(proj->style % MAB_STYLE_COUNT);
-
-    static const uint8_t k_hiphop_roots[8] = { 0u, 2u, 3u, 5u, 7u, 8u, 9u, 10u }; /* C, D, Eb, F, G, Ab, A, Bb */
-    proj->root_pc = k_hiphop_roots[mab_rng_next(rng) % 8u];
-
-    switch (st) {
-    case MAB_STYLE_WESTCOAST: proj->scale = (c > 0.65f && (mab_rng_next(rng) & 1u)) ? MAB_SCALE_PHRYGIAN : MAB_SCALE_DORIAN; break;
-    case MAB_STYLE_BOOMBAP:   proj->scale = (c > 0.70f) ? MAB_SCALE_HIRAJOSHI : MAB_SCALE_AEOLIAN; break;
-    case MAB_STYLE_JAZZHOP:   proj->scale = (c > 0.65f) ? MAB_SCALE_YO_QUARTAL : MAB_SCALE_DORIAN; break;
-    case MAB_STYLE_LOFI:      proj->scale = (mab_rng_next(rng) & 1u) ? MAB_SCALE_MAJOR : MAB_SCALE_DORIAN; break;
-    case MAB_STYLE_TRAP:      proj->scale = (c > 0.50f) ? MAB_SCALE_PHRYG_DOM : MAB_SCALE_PHRYGIAN; break;
-    default:                  proj->scale = MAB_SCALE_AEOLIAN; break;
-    }
-
-    /* Set stylistically authentic tempo & swing only on full beat generation */
-    switch (st) {
-    case MAB_STYLE_WESTCOAST: proj->bpm = (uint16_t)(64u + (mab_rng_next(rng) % 14u)); proj->swing = 50u; break;
-    case MAB_STYLE_BOOMBAP:   proj->bpm = (uint16_t)(58u + (mab_rng_next(rng) % 12u)); proj->swing = 50u; break;
-    case MAB_STYLE_JAZZHOP:   proj->bpm = (uint16_t)(70u + (mab_rng_next(rng) % 14u)); proj->swing = 52u; break;
-    case MAB_STYLE_LOFI:      proj->bpm = (uint16_t)(74u + (mab_rng_next(rng) % 16u)); proj->swing = 50u; break;
-    case MAB_STYLE_TRAP:      proj->bpm = (uint16_t)(62u + (mab_rng_next(rng) % 12u)); proj->swing = 50u; break;
-    default:                  proj->bpm = (uint16_t)(94u + (mab_rng_next(rng) % 18u)); proj->swing = 50u; break;
-    }
-
-    /* Build harmony context from style progression */
-    mab_harmony_ctx_t h;
-    memset(&h, 0, sizeof(h));
-    h.root_pc = proj->root_pc;
-    h.scale = proj->scale;
-    const mab_prog_t *pr = &k_progs[st][mab_rng_next(rng) % 6u];
-    for (int b = 0; b < 4; ++b) {
-        h.bar_roots[b] = (uint8_t)((h.root_pc + 12u + pr->roots[b]) % 12u);
-        h.bar_qual[b] = pr->qual[b];
-    }
-
-    /* Match curated presets to style while respecting Chaos */
-    static const uint8_t k_style_presets[MAB_STYLE_COUNT][4] = {
-        { MAB_KIT_WESTCOAST_94, MAB_BASS_WEST_MOOG,    MAB_MID_BARK_TINE, MAB_HI_GFUNK_WHISTLE },
-        { MAB_KIT_BOOMBAP_12B,  MAB_BASS_FAT_SAW,      MAB_MID_WEST_BRASS,MAB_HI_TAPE_FLUTE    },
-        { MAB_KIT_JAZZ_BRUSH,   MAB_BASS_DUB_ROUND,    MAB_MID_FM_EPIANO, MAB_HI_TAPE_FLUTE    },
-        { MAB_KIT_LOFI_ROOM,    MAB_BASS_PURE_SUB,     MAB_MID_DUSTY_PLUCK,MAB_HI_DREAM_PAD    },
-        { MAB_KIT_CIRCUIT_808,  MAB_BASS_SUB_808_GLIDE,MAB_MID_FAT_SAW,   MAB_HI_DARK_BELL     },
-        { MAB_KIT_RAGGA_DUB,    MAB_BASS_DUB_ROUND,    MAB_MID_DUB_ORGAN, MAB_HI_RAGGA_STAB    }
-    };
-    for (uint8_t t = 0u; t < MAB_NUM_TRACKS; ++t) {
-        uint8_t bank_off = (uint8_t)((mab_rng_next(rng) % 3u) * 6u);
-        uint8_t p_id = (uint8_t)((k_style_presets[st][t] + bank_off) % MAB_NUM_PRESETS);
-        if (c > 0.45f && mab_rng_unif(rng) < (c - 0.25f)) {
-            p_id = (uint8_t)(mab_rng_next(rng) % MAB_NUM_PRESETS);
-        }
-        proj->tracks[t].preset = p_id;
-        mab_preset_defaults(t, p_id, proj->tracks[t].p);
-        proj->tracks[t].mute = 0u;
-        proj->tracks[t].solo = 0u;
-    }
-
-    mab_scene_t *sc = &proj->scenes[proj->active_scene % MAB_NUM_SCENES];
-    build_drums_pattern(sc, proj->tracks[MAB_TRK_DRUMS].length, st, proj->chaos, rng);
-    build_bass_pattern(sc, &h, st, proj->chaos, rng);
-    build_mid_pattern(sc, &h, st, proj->chaos, rng);
-    build_hi_pattern(sc, &h, st, proj->chaos, rng);
-}
-
-void mab_gen_vary_track_pattern(mab_project_t *proj, uint8_t track_id, uint32_t *rng)
-{
-    if (!proj || !rng) return;
-    track_id %= MAB_NUM_TRACKS;
-
-    /* Step 1: ALWAYS analyze the live harmony & key of what is currently playing! */
-    mab_harmony_ctx_t h;
-    mab_analyze_harmony(proj, &h);
-    proj->root_pc = h.root_pc;
-    proj->scale = h.scale;
-
-    mab_scene_t *sc = &proj->scenes[proj->active_scene % MAB_NUM_SCENES];
-    mab_scene_t candidate;
-    memcpy(&candidate, sc, sizeof(candidate));
-
-    float c = (float)proj->chaos * 0.01f;
-    /* Blend probability: low CAOS keeps ~75% of existing loop; high CAOS reimagines ~85% */
-    float mut_prob = 0.22f + 0.68f * c;
-    mab_style_t st = (mab_style_t)(proj->style % MAB_STYLE_COUNT);
-
-    if (track_id == MAB_TRK_DRUMS) {
-        build_drums_pattern(&candidate, proj->tracks[MAB_TRK_DRUMS].length, st, proj->chaos, rng);
-        for (uint8_t s = 0u; s < MAB_MAX_STEPS; ++s) {
-            bool anchor = ((s & 15u) == 0u || (s & 15u) == 4u || (s & 15u) == 12u);
-            if (mab_rng_unif(rng) < (anchor ? mut_prob * 0.35f : mut_prob)) {
-                sc->drums[s] = candidate.drums[s];
-            }
-        }
-        /* Guarantee kick on step 0 unless extreme chaos */
-        if (proj->chaos < 85u) sc->drums[0].mask |= MAB_DRUM_BIT_KICK;
-    } else if (track_id == MAB_TRK_BASS) {
-        build_bass_pattern(&candidate, &h, st, proj->chaos, rng);
-        for (uint8_t s = 0u; s < MAB_MAX_STEPS; ++s) {
-            bool existing = (sc->bass[s].flags & 1u) != 0u;
-            if (!existing || mab_rng_unif(rng) < mut_prob) {
-                sc->bass[s] = candidate.bass[s];
-            } else if (mab_rng_unif(rng) < 0.35f + 0.35f * c) {
-                /* Harmonic variation of existing note: octave/5th/scale neighbor */
-                int8_t shift = (mab_rng_next(rng) & 1u) ? 7 : ((mab_rng_next(rng) & 1u) ? 12 : -5);
-                int n = (int)sc->bass[s].note + shift;
-                while (n < 28) n += 12;
-                while (n > 46) n -= 12;
-                sc->bass[s].note = mab_quantize_to_scale((uint8_t)n, h.root_pc, h.scale);
-            }
-        }
-    } else if (track_id == MAB_TRK_MID) {
-        build_mid_pattern(&candidate, &h, st, proj->chaos, rng);
-        float mid_mut = 0.65f + 0.30f * c;
-        for (uint8_t s = 0u; s < MAB_MAX_STEPS; ++s) {
-            if (mab_rng_unif(rng) < mid_mut) {
-                sc->mid[s] = candidate.mid[s];
-            }
-        }
-    } else { /* MAB_TRK_HI */
-        build_hi_pattern(&candidate, &h, st, proj->chaos, rng);
-        float hi_mut = 0.72f + 0.25f * c;
-        for (uint8_t s = 0u; s < MAB_MAX_STEPS; ++s) {
-            if (mab_rng_unif(rng) < hi_mut) {
-                sc->hi[s] = candidate.hi[s];
-            } else if ((sc->hi[s].flags & 1u) && sc->hi[s].note > 0u) {
-                uint8_t bar = (uint8_t)((s / 16u) & 3u);
-                sc->hi[s].note = guard_anti_b9(mab_quantize_to_scale(sc->hi[s].note, h.root_pc, h.scale),
-                                               h.bar_roots[bar], h.bar_qual[bar], h.root_pc, h.scale);
-            }
-        }
-    }
-    /* Note: proj->tracks[track_id].preset and .p[0..3] are strictly UNTOUCHED! */
 }
 
 void mab_gen_mutate_track_params(mab_project_t *proj, uint8_t track_id, uint32_t *rng)
 {
-    if (!proj || !rng) return;
-    track_id %= MAB_NUM_TRACKS;
-    mab_track_cfg_t *tc = &proj->tracks[track_id];
+    if (!proj || track_id >= MAB_NUM_TRACKS || !rng) return;
+    float c = 0.20f + (float)proj->chaos * 0.008f;
+    uint8_t base[4];
+    mab_preset_defaults(track_id, proj->tracks[track_id].preset, base);
 
-    /* Safe truncated-normal mutation around current timbre values scaled by CAOS */
-    float spread = 8.0f + 0.42f * (float)proj->chaos; /* 8..50 units */
-    for (uint8_t i = 0u; i < 4u; ++i) {
+    for (uint8_t k = 0u; k < 4u; ++k) {
+        int cur = (int)proj->tracks[track_id].p[k];
+        float spread = 14.0f * c;
         int delta = (int)(mab_rng_gauss_approx(rng) * spread);
-        /* Avoid zero no-op mutation on tap */
-        if (delta == 0) delta = (mab_rng_next(rng) & 1u) ? 4 : -4;
-        int nv = (int)tc->p[i] + delta;
-        /* Guard musical safe bounds (never mute cutoff to 0 or blow out tune) */
-        int lo = (i == 0u && track_id == MAB_TRK_DRUMS) ? 20 : 12;
-        int hi = (i == 0u && track_id == MAB_TRK_DRUMS) ? 80 : 94;
-        tc->p[i] = (uint8_t)(nv < lo ? lo : (nv > hi ? hi : nv));
+        int nv = cur + delta;
+        int lo = (int)base[k] - 26; if (lo < 8) lo = 8;
+        int hi = (int)base[k] + 26; if (hi > 94) hi = 94;
+        if (nv < lo) nv = lo;
+        if (nv > hi) nv = hi;
+        proj->tracks[track_id].p[k] = (uint8_t)nv;
     }
 }
 
 void mab_gen_new_track_preset(mab_project_t *proj, uint8_t track_id, uint32_t *rng)
 {
-    if (!proj || !rng) return;
-    track_id %= MAB_NUM_TRACKS;
-    mab_track_cfg_t *tc = &proj->tracks[track_id];
-
-    /* Pick a DIFFERENT preset from current one */
-    uint8_t cur = tc->preset % MAB_NUM_PRESETS;
-    uint8_t step = (uint8_t)(1u + (mab_rng_next(rng) % (MAB_NUM_PRESETS - 1u)));
-    uint8_t next = (uint8_t)((cur + step) % MAB_NUM_PRESETS);
-    tc->preset = next;
-    mab_preset_defaults(track_id, next, tc->p);
+    if (!proj || track_id >= MAB_NUM_TRACKS || !rng) return;
+    uint8_t cur = proj->tracks[track_id].preset;
+    uint8_t np = (uint8_t)((cur + 1u + (mab_rng_next(rng) % (MAB_NUM_PRESETS - 1u))) % MAB_NUM_PRESETS);
+    proj->tracks[track_id].preset = np;
+    mab_preset_defaults(track_id, np, proj->tracks[track_id].p);
     mab_gen_mutate_track_params(proj, track_id, rng);
 }
 
 void mab_gen_clear_track(mab_project_t *proj, uint8_t track_id)
 {
-    if (!proj) return;
+    if (!proj || track_id >= MAB_NUM_TRACKS) return;
     mab_scene_t *sc = &proj->scenes[proj->active_scene % MAB_NUM_SCENES];
-    switch (track_id % MAB_NUM_TRACKS) {
-    case MAB_TRK_DRUMS: memset(sc->drums, 0, sizeof(sc->drums)); break;
-    case MAB_TRK_BASS:  memset(sc->bass,  0, sizeof(sc->bass));  break;
-    case MAB_TRK_MID:   memset(sc->mid,   0, sizeof(sc->mid));   break;
-    default:            memset(sc->hi,    0, sizeof(sc->hi));    break;
+    if (track_id == MAB_TRK_DRUMS)     memset(sc->drums, 0, sizeof(sc->drums));
+    else if (track_id == MAB_TRK_BASS) memset(sc->bass, 0, sizeof(sc->bass));
+    else if (track_id == MAB_TRK_MID)  memset(sc->mid, 0, sizeof(sc->mid));
+    else if (track_id == MAB_TRK_HI)   memset(sc->hi, 0, sizeof(sc->hi));
+}
+
+void mab_gen_vary_track_pattern(mab_project_t *proj, uint8_t track_id, uint32_t *rng)
+{
+    if (!proj || track_id >= MAB_NUM_TRACKS || !rng) return;
+    mab_scene_t *sc = &proj->scenes[proj->active_scene % MAB_NUM_SCENES];
+    mab_harmony_ctx_t h;
+    mab_analyze_harmony(proj, &h);
+    mab_style_t st = (mab_style_t)(proj->style % MAB_STYLE_COUNT);
+
+    if (track_id == MAB_TRK_DRUMS) {
+        build_drum_pattern(sc, st, proj->chaos, proj->tracks[MAB_TRK_DRUMS].length, rng);
+    } else if (track_id == MAB_TRK_BASS) {
+        build_bass_pattern(sc, &h, st, proj->chaos, rng);
+    } else if (track_id == MAB_TRK_MID) {
+        build_mid_pattern(sc, &h, st, proj->chaos, rng);
+    } else if (track_id == MAB_TRK_HI) {
+        build_hi_pattern(sc, &h, st, proj->chaos, rng);
     }
 }
 
-/* ==================== AUTONOMOUS HIP-HOP DJ AUTO-MIX ARRANGER (6 GLO TAP) ==================== */
+void mab_gen_full_beat(mab_project_t *proj, uint32_t *rng)
+{
+    if (!proj || !rng) return;
+    mab_style_t st = (mab_style_t)(proj->style % MAB_STYLE_COUNT);
+    mab_scene_t *sc = &proj->scenes[proj->active_scene % MAB_NUM_SCENES];
+
+    /* Style-authentic Ambient BPM & scale recipes */
+    static const uint8_t k_bpm_lo[MAB_STYLE_COUNT]   = { 64u, 52u, 70u, 62u, 56u, 96u };
+    static const uint8_t k_bpm_span[MAB_STYLE_COUNT] = { 16u, 14u, 18u, 16u, 14u, 18u };
+    static const uint8_t k_def_sc[MAB_STYLE_COUNT]   = { 0u,  2u,  1u,  4u,  6u,  1u  }; /* LYD, MIN, DOR, PNT, QRT, DOR */
+    static const uint8_t k_roots[6] = { 4u, 2u, 0u, 9u, 7u, 5u }; /* E, D, C, A, G, F */
+
+    proj->bpm     = (uint8_t)(k_bpm_lo[st] + (mab_rng_next(rng) % k_bpm_span[st]));
+    proj->swing   = 50u;
+    proj->root_pc = k_roots[mab_rng_next(rng) % 6u];
+    proj->scale   = k_def_sc[st];
+
+    /* RUL-AMB-001: Brian Eno asynchronous polymetric track loops (non-repeating phase drift!) */
+    if ((uint8_t)st == 5u) { /* Berlin School: hypnotic 16/16/32/24 phase */
+        proj->tracks[MAB_TRK_DRUMS].length = 16u;
+        proj->tracks[MAB_TRK_BASS].length  = 16u;
+        proj->tracks[MAB_TRK_MID].length   = 32u;
+        proj->tracks[MAB_TRK_HI].length    = 24u;
+    } else { /* Classic Eno asynchronous ambient loops */
+        proj->tracks[MAB_TRK_DRUMS].length = 16u;
+        proj->tracks[MAB_TRK_BASS].length  = 32u;
+        proj->tracks[MAB_TRK_MID].length   = 24u;
+        proj->tracks[MAB_TRK_HI].length    = 20u;
+    }
+
+    const mab_prog_t *pr = &k_progs[st][mab_rng_next(rng) % 8u];
+    mab_harmony_ctx_t h;
+    memset(&h, 0, sizeof(h));
+    h.root_pc = proj->root_pc;
+    h.scale   = proj->scale;
+    h.confidence = 100u;
+    for (uint8_t b = 0u; b < 4u; ++b) {
+        h.bar_roots[b] = (uint8_t)((proj->root_pc + (uint8_t)pr->roots[b]) % 12u);
+        h.bar_qual[b]  = pr->qual[b];
+    }
+
+    build_drum_pattern(sc, st, proj->chaos, proj->tracks[MAB_TRK_DRUMS].length, rng);
+    build_bass_pattern(sc, &h, st, proj->chaos, rng);
+    build_mid_pattern(sc, &h, st, proj->chaos, rng);
+    build_hi_pattern(sc, &h, st, proj->chaos, rng);
+
+    for (uint8_t t = 0u; t < MAB_NUM_TRACKS; ++t) {
+        mab_gen_new_track_preset(proj, t, rng);
+    }
+
+    /* Ambient spatial FX calibration per style */
+    proj->sidechain  = ((uint8_t)st == 5u) ? 14u : 6u;
+    proj->fx.dly_div = ((uint8_t)st == 5u) ? 4u : 2u;
+    proj->fx.dly_fb  = ((uint8_t)st == 1u) ? 58u : 52u;
+    proj->fx.dly_mix = ((uint8_t)st == 5u) ? 34u : 28u;
+    proj->fx.rev_decay = ((uint8_t)st == 1u || (uint8_t)st == 4u) ? 90u : 84u;
+    proj->fx.rev_mix   = ((uint8_t)st == 5u) ? 38u : 46u;
+}
+
+/* ============================================================================
+ * 32-Bar / 4-Archetype Ambient Slow-Evolution Auto-Mix (Laurie Spiegel Drift)
+ * NO sudden hard cuts! Smooth fader swells preserving reverb/delay tails.
+ * ============================================================================ */
+static const char *k_aj_phases[7] = { "DRF", "SWL", "BLM", "SUS", "WSH", "SPC", "EVO" };
 
 const char *mab_autojam_phase_short(uint8_t phase)
 {
-    static const char *k_ph[7] = { "DRF", "SWL", "SHM", "FLT", "ECH", "GLW", "MOR" };
-    return k_ph[phase % 7u];
+    return k_aj_phases[phase % 7u];
 }
 
 void mab_autojam_init(mab_autojam_t *aj)
@@ -809,123 +608,92 @@ void mab_autojam_set_active(mab_autojam_t *aj, mab_project_t *proj, bool on)
     if (!aj || !proj) return;
     proj->auto_mode = on ? 1u : 0u;
     if (on) {
-        /* Preserve user's existing composition, mutes & FX as exact starting point! */
         aj->bar_count = 0u;
         aj->phase = 0u;
         for (uint8_t t = 0u; t < MAB_NUM_TRACKS; ++t) {
             aj->saved_mutes[t] = proj->tracks[t].mute;
-            aj->saved_volumes[t] = proj->tracks[t].volume;
-            aj->target_volumes[t] = (proj->tracks[t].volume >= 55u) ? proj->tracks[t].volume : 80u;
+            aj->saved_volumes[t] = (proj->tracks[t].volume >= 30u) ? proj->tracks[t].volume : 78u;
+            aj->target_volumes[t] = aj->saved_volumes[t];
         }
         aj->saved_flt_mix = proj->fx.flt_mix;
         aj->saved_flt_cut = proj->fx.flt_cutoff;
         aj->saved_dly_mix = proj->fx.dly_mix;
         aj->saved_dly_fb  = proj->fx.dly_fb;
-        aj->has_snapshot = true;
+        aj->has_snapshot  = true;
     } else if (aj->has_snapshot) {
         for (uint8_t t = 0u; t < MAB_NUM_TRACKS; ++t) {
-            proj->tracks[t].mute = aj->saved_mutes[t];
+            proj->tracks[t].mute   = aj->saved_mutes[t];
             proj->tracks[t].volume = aj->saved_volumes[t];
         }
         proj->fx.flt_mix    = aj->saved_flt_mix;
         proj->fx.flt_cutoff = aj->saved_flt_cut;
         proj->fx.dly_mix    = aj->saved_dly_mix;
         proj->fx.dly_fb     = aj->saved_dly_fb;
-        aj->has_snapshot = false;
+        aj->has_snapshot    = false;
     }
 }
 
 void mab_autojam_on_bar(mab_autojam_t *aj, mab_project_t *proj, uint32_t *rng)
 {
-    if (!aj || !proj || !rng || !proj->auto_mode) return;
+    if (!aj || !proj || !rng) return;
+    if (!aj->has_snapshot) mab_autojam_set_active(aj, proj, true);
+
     aj->bar_count++;
+    uint32_t b32 = aj->bar_count % 32u;
+    uint32_t arch = (aj->bar_count / 32u) & 3u;
 
-    float c = (float)proj->chaos * 0.01f;
-    uint32_t cycle = aj->bar_count & 15u;          /* 16-bar DJ phrasing cycle */
-    uint32_t arch  = (aj->bar_count >> 4) & 3u;    /* 4 alternating arrangement archetypes! */
+    /* Ambient NEVER hard-mutes tracks mid-phrase (preserves tails via smooth fader swells!) */
+    for (uint8_t t = 0u; t < MAB_NUM_TRACKS; ++t) {
+        proj->tracks[t].mute = 0u;
+        aj->target_volumes[t] = aj->saved_volumes[t];
+    }
 
-    /* Bar 1 & Bar 9: Phrase anchors — restore clean FX & unmute with organic fader swell */
-    if (cycle == 0u || cycle == 8u) {
-        aj->phase = (cycle == 0u) ? 0u : 3u; /* GRV / HOK */
-        for (uint8_t t = 0u; t < MAB_NUM_TRACKS; ++t) {
-            proj->tracks[t].mute = 0u;
-            if (proj->tracks[t].volume < aj->target_volumes[t]) {
-                proj->tracks[t].volume = aj->target_volumes[t];
-            }
+    if (b32 < 6u) {
+        aj->phase = 0u; /* DRF: Open warm drone + pads settling in */
+        aj->target_volumes[MAB_TRK_DRUMS] = (uint8_t)(aj->saved_volumes[MAB_TRK_DRUMS] * 60u / 100u);
+        aj->target_volumes[MAB_TRK_HI]    = (uint8_t)(aj->saved_volumes[MAB_TRK_HI] * 70u / 100u);
+        proj->fx.flt_mix = 0u;
+        proj->fx.dly_mix = aj->saved_dly_mix;
+    } else if (b32 < 12u) {
+        aj->phase = 1u; /* SWL: Gradual swell bringing chimes & texture up */
+        proj->fx.flt_mix    = 18u;
+        proj->fx.flt_cutoff = (uint8_t)(38u + (b32 - 6u) * 2u);
+    } else if (b32 < 20u) {
+        aj->phase = 2u; /* BLM: Full lush harmonic bloom */
+        proj->fx.flt_mix = 0u;
+        proj->fx.dly_mix = (uint8_t)((aj->saved_dly_mix + 8u <= 60u) ? (aj->saved_dly_mix + 8u) : 60u);
+        if (b32 == 14u) {
+            mab_gen_vary_track_pattern(proj, MAB_TRK_HI, rng);
         }
-        proj->fx.flt_cutoff = aj->saved_flt_cut;
-        proj->fx.flt_mix    = aj->saved_flt_mix;
+    } else if (b32 < 26u) {
+        aj->phase = (arch == 1u) ? 5u : 4u; /* WSH / SPC: Deep wash, bass recedes softly */
+        aj->target_volumes[MAB_TRK_DRUMS] = (uint8_t)(aj->saved_volumes[MAB_TRK_DRUMS] * 35u / 100u);
+        aj->target_volumes[MAB_TRK_BASS]  = (uint8_t)(aj->saved_volumes[MAB_TRK_BASS] * 55u / 100u);
+        proj->fx.flt_mix    = 28u;
+        proj->fx.flt_cutoff = 36u;
+        proj->fx.dly_mix    = 44u;
+        proj->fx.dly_fb     = 64u;
+    } else {
+        aj->phase = 6u; /* EVO: Gentle return & subtle organic timbre mutation */
+        proj->fx.flt_mix    = 14u;
+        proj->fx.flt_cutoff = 46u;
         proj->fx.dly_mix    = aj->saved_dly_mix;
         proj->fx.dly_fb     = aj->saved_dly_fb;
-        if (cycle == 8u && mab_rng_unif(rng) < 0.48f + 0.45f * c) {
-            uint8_t t = (uint8_t)(mab_rng_next(rng) % MAB_NUM_TRACKS);
-            mab_gen_vary_track_pattern(proj, t, rng);
+        if (b32 == 28u) {
+            mab_gen_mutate_track_params(proj, (uint8_t)((arch & 1u) ? MAB_TRK_MID : MAB_TRK_HI), rng);
         }
-    } else if (cycle == 2u && arch == 1u) {
-        /* Archetype 1 (Progressive Fader-Riding): smoothly dip Mid/Hi volume instead of hard mute! */
-        aj->phase = 4u;
-        proj->tracks[MAB_TRK_HI].volume  = (uint8_t)(aj->target_volumes[MAB_TRK_HI] / 2u);
-        proj->tracks[MAB_TRK_MID].volume = (uint8_t)(aj->target_volumes[MAB_TRK_MID] * 2u / 3u);
-    } else if (cycle == 3u) {
-        aj->phase = 1u; /* BLD */
-        if (c > 0.12f) {
-            proj->fx.flt_mix = (uint8_t)(28u + (uint8_t)(c * 42.0f));
-            proj->fx.flt_cutoff = (arch == 2u) ? 34u : 64u; /* Dub LPF dip vs Club HPF rise */
-        }
-    } else if (cycle == 4u) {
-        aj->phase = 4u; /* SWP */
-        proj->fx.flt_mix = aj->saved_flt_mix;
-        proj->fx.flt_cutoff = aj->saved_flt_cut;
-        if (arch == 3u) {
-            /* Dynamic breakdown: strip Hi & dim Mid */
-            proj->tracks[MAB_TRK_HI].mute = 1u;
-            proj->tracks[MAB_TRK_MID].volume = (uint8_t)(aj->target_volumes[MAB_TRK_MID] / 2u);
-        } else if (mab_rng_unif(rng) < 0.55f + 0.30f * c) {
-            proj->tracks[MAB_TRK_HI].mute = 1u;
-        }
-    } else if (cycle == 7u) {
-        /* Bar 8: Classic 1-Bar Pre-Drop Tension + Post-Fader Dub Echo Throw */
-        aj->phase = 2u; /* DRP */
-        proj->tracks[MAB_TRK_HI].mute = 0u;
-        proj->tracks[MAB_TRK_BASS].mute = 1u;
-        if (c > 0.32f || arch == 3u) proj->tracks[MAB_TRK_DRUMS].mute = 1u;
-        proj->fx.dly_mix = (uint8_t)(26u + (uint8_t)(c * 34.0f));
-        proj->fx.dly_fb  = (uint8_t)(46u + (uint8_t)(c * 26.0f));
-    } else if (cycle == 11u) {
-        aj->phase = 5u; /* DUB */
-        if (c > 0.18f) {
-            proj->fx.dly_mix = (uint8_t)(22u + (uint8_t)(c * 36.0f));
-            proj->fx.dly_fb  = (uint8_t)(40u + (uint8_t)(c * 30.0f));
-            if (arch == 2u) {
-                proj->fx.flt_mix = 36u;
-                proj->fx.flt_cutoff = 38u;
-            }
-        }
-    } else if (cycle == 12u) {
-        aj->phase = 6u; /* VAR */
-        proj->fx.dly_mix = aj->saved_dly_mix;
-        proj->fx.dly_fb  = aj->saved_dly_fb;
-        proj->fx.flt_mix = aj->saved_flt_mix;
-        proj->fx.flt_cutoff = aj->saved_flt_cut;
-        if (c > 0.18f && mab_rng_unif(rng) < 0.50f + 0.45f * c) {
-            uint8_t t = (uint8_t)(1u + (mab_rng_next(rng) % 3u));
-            mab_gen_mutate_track_params(proj, t, rng);
-        }
-    } else if (cycle == 15u) {
-        aj->phase = 1u; /* BLD */
-        proj->fx.flt_mix = (uint8_t)(34u + (uint8_t)(c * 42.0f));
-        proj->fx.flt_cutoff = 67u;
-        if (mab_rng_unif(rng) < 0.45f + 0.45f * c) {
+        if (b32 == 31u) {
             mab_gen_vary_track_pattern(proj, MAB_TRK_DRUMS, rng);
         }
     }
 
-    /* Smooth continuous fader-riding recovery for any active lowered channel */
+    /* Smooth slow fader recovery & swells (never jumps abruptly!) */
     for (uint8_t t = 0u; t < MAB_NUM_TRACKS; ++t) {
-        if (!proj->tracks[t].mute && proj->tracks[t].volume < aj->target_volumes[t]) {
-            uint8_t step_v = (arch == 1u) ? 14u : 22u;
-            uint8_t next_v = (uint8_t)(proj->tracks[t].volume + step_v);
-            proj->tracks[t].volume = (next_v > aj->target_volumes[t]) ? aj->target_volumes[t] : next_v;
-        }
+        int cur = (int)proj->tracks[t].volume;
+        int tgt = (int)aj->target_volumes[t];
+        int step = 8; /* Extra-gentle ambient fader glide per bar */
+        if (cur < tgt) cur = (cur + step > tgt) ? tgt : (cur + step);
+        else if (cur > tgt) cur = (cur - step < tgt) ? tgt : (cur - step);
+        proj->tracks[t].volume = (uint8_t)cur;
     }
 }

@@ -8,16 +8,16 @@ void mhs_project_init_default(mhs_project_t *proj)
     memset(proj, 0, sizeof(*proj));
     proj->magic        = MHS_PROJECT_MAGIC;
     proj->version      = MHS_FORMAT_VERSION;
-    proj->bpm          = 121u; /* Iconic 94 BPM West Coast Hip-Hop pocket */
-    proj->swing        = 56u; /* Subtle MPC groove */
-    proj->chaos        = 35u; /* Creative sweet spot */
-    proj->style        = MHS_STYLE_WESTCOAST;
-    proj->root_pc      = 2u;  /* D Dorian / Minor */
+    proj->bpm          = 122u; /* Deep House club pocket (118-130 BPM) */
+    proj->swing        = 57u;  /* RUL-HSE-001: 54-60% MPC House groove swing */
+    proj->chaos        = 35u;  /* Creative sweet spot */
+    proj->style        = MHS_STYLE_WESTCOAST; /* Slot 0 = DEEP HSE */
+    proj->root_pc      = 9u;   /* A Minor / Dorian (research baseline) */
     proj->scale        = MHS_SCALE_DORIAN;
     proj->active_scene = 0u;
     proj->auto_mode    = 0u;
-    proj->sidechain    = 58u;
-    proj->rng_seed     = 0x19940913u;
+    proj->sidechain    = 52u;
+    proj->rng_seed     = 0x0909122u;
 
     /* Track defaults: 16 steps, balanced punchy mix */
     static const uint8_t k_def_vol[MHS_NUM_TRACKS] = { 92u, 88u, 76u, 72u };
@@ -56,11 +56,11 @@ void mhs_project_init_default(mhs_project_t *proj)
     proj->fx.rev_size   = 50u;
     proj->fx.rev_mix    = 20u;  /* Light studio room glue */
 
-    /* Populate initial West Coast 90s Hip-Hop showcase groove */
+    /* Populate initial Deep House showcase groove */
     uint32_t seed = proj->rng_seed;
     mhs_gen_full_beat(proj, &seed);
-    proj->bpm = 121u;
-    proj->swing = 56u;
+    proj->bpm = 122u;
+    proj->swing = 57u;
     proj->rng_seed = seed;
 }
 
@@ -175,16 +175,15 @@ void mhs_engine_process(mhs_engine_t *eng, float *out_lr, uint32_t frames)
         uint32_t chunk = frames - done;
         if (chunk > MHS_MAX_BLOCK_FRAMES) chunk = MHS_MAX_BLOCK_FRAMES;
 
-        /* Sub-block sample-accurate stepping: split chunk cleanly at next sequencer step edge! */
+        /* Sub-block sample-accurate stepping: split at next step OR pending microtiming/roll edge! */
         uint32_t sub = chunk;
         if (eng->seq.playing) {
             if (eng->seq.sample_in_step == 0u) {
-                /* Fire step right now at sample 0 of this sub-block */
                 mhs_seq_tick_sample(&eng->seq, &eng->project, &eng->drums, &eng->bass, &eng->mid, &eng->hi, &eng->rng);
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
-                /* Advance remaining (sub - 1) samples in step counter */
                 eng->seq.sample_in_step += (sub - 1u);
                 if (eng->seq.sample_in_step >= eng->seq.cur_step_len_samples) {
                     eng->seq.sample_in_step = 0u;
@@ -192,6 +191,7 @@ void mhs_engine_process(mhs_engine_t *eng, float *out_lr, uint32_t frames)
             } else {
                 uint32_t rem = (eng->seq.cur_step_len_samples > eng->seq.sample_in_step)
                                ? (eng->seq.cur_step_len_samples - eng->seq.sample_in_step) : 1u;
+                if (eng->seq.pend_drum_rem > 0u && eng->seq.pend_drum_rem < rem) rem = eng->seq.pend_drum_rem;
                 if (sub > rem) sub = rem;
                 eng->seq.sample_in_step += sub;
                 if (eng->seq.sample_in_step >= eng->seq.cur_step_len_samples) {
@@ -222,6 +222,9 @@ void mhs_engine_process(mhs_engine_t *eng, float *out_lr, uint32_t frames)
 
         mhs_mixer_fx_process(&eng->mixer, &eng->project, in_l, in_r,
                              eng->drums.kick_env_out, &out_lr[done * 2u], sub);
+        if (eng->seq.playing) {
+            mhs_seq_advance_pending(&eng->seq, &eng->project, &eng->drums, sub);
+        }
         done += sub;
     }
 }

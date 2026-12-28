@@ -1,7 +1,9 @@
-/* MOONCHIP 4-Channel Performance Mixer + 4 Global FX (Auto-Bypass at Mix=0%) + Master Bus
- * FX Chain: 1:FILTER (bipolar DJ LP/HP) -> 2:SATURATION (Tape/12-bit/Tube)
- *           -> 3:DELAY (BPM-synced stereo, 2:1 decimated) -> 4:REVERB (2:1 FDN 4x4)
- *           -> Master Bus Glue + Brickwall Limiter (ceiling 0 dBFS, zero NaN/Inf). */
+/* MOONCHIP 4-Channel Performance Mixer + 4 Global FX + Crisp Chiptune Hardware Master Bus
+ * Implements Primata Musicology RUL-CHP-002:
+ *  - Authentic crisp hardware headroom (minimal bus compression so 4-bit envelopes stay razor-punchy!)
+ *  - Clean reverb return HPF @ 300 Hz + 7.5 kHz LPF (zero mud or digital metallic ring)
+ *  - Strict mono sub-bass coherence below 140 Hz (NES Triangle / C64 SID bass precision)
+ *  - Safe soft-clipped delay feedback & transparent brickwall limiter (zero NaN/Inf). */
 #include "mch/fx.h"
 #include <string.h>
 
@@ -21,8 +23,23 @@ void mch_mixer_fx_init(mch_mixer_fx_t *m, float sr)
     mch_onepole_reset(&m->dly_lp_r);
     mch_onepole_reset(&m->dly_hp_l);
     mch_onepole_reset(&m->dly_hp_r);
-    mch_onepole_set_hp(&m->dly_hp_l, 220.0f, m->sr * 0.5f);
-    mch_onepole_set_hp(&m->dly_hp_r, 220.0f, m->sr * 0.5f);
+    mch_onepole_set_hp(&m->dly_hp_l, 280.0f, m->sr * 0.5f);
+    mch_onepole_set_hp(&m->dly_hp_r, 280.0f, m->sr * 0.5f);
+
+    /* RUL-CHP-002: Tight reverb return HPF 300 Hz + 7.5 kHz anti-fizz LPF */
+    mch_onepole_reset(&m->rev_hp_l);
+    mch_onepole_reset(&m->rev_hp_r);
+    mch_onepole_set_hp(&m->rev_hp_l, 300.0f, m->sr * 0.5f);
+    mch_onepole_set_hp(&m->rev_hp_r, 300.0f, m->sr * 0.5f);
+    mch_onepole_reset(&m->rev_lp_out_l);
+    mch_onepole_reset(&m->rev_lp_out_r);
+    mch_onepole_set_lp(&m->rev_lp_out_l, 7500.0f, m->sr * 0.5f);
+    mch_onepole_set_lp(&m->rev_lp_out_r, 7500.0f, m->sr * 0.5f);
+
+    /* Strict mono sub-bass below 140 Hz */
+    mch_onepole_reset(&m->sub_mono_hp);
+    mch_onepole_set_hp(&m->sub_mono_hp, 140.0f, m->sr);
+
     mch_chop_init(&m->chop, m->sr);
 }
 
@@ -36,17 +53,20 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
 {
     if (!m || !proj || !out_lr || frames == 0u) return;
 
-    /* 1. Compute target channel gains honoring Mute & Solo */
+    /* 1. Compute target channel gains honoring Mute & Solo (+ classic DMG/C64 panning behavior) */
     bool any_solo = false;
     for (uint8_t t = 0u; t < MCH_NUM_TRACKS; ++t) {
         if (proj->tracks[t].solo) any_solo = true;
     }
+    bool is_mono_sid = ((uint8_t)proj->style == 2u); /* C64 SID authentic mono-tight image */
     float target_g[MCH_NUM_TRACKS];
     float pan_l[MCH_NUM_TRACKS], pan_r[MCH_NUM_TRACKS];
     for (uint8_t t = 0u; t < MCH_NUM_TRACKS; ++t) {
         bool audible = any_solo ? (proj->tracks[t].solo != 0u) : (proj->tracks[t].mute == 0u);
         target_g[t] = audible ? ((float)proj->tracks[t].volume * 0.01f) : 0.0f;
-        float p = (t == MCH_TRK_BASS) ? 0.0f : mch_clampf((float)proj->tracks[t].pan * 0.02f, -1.0f, 1.0f);
+        float p = (t == MCH_TRK_BASS || is_mono_sid)
+                ? 0.0f
+                : mch_clampf((float)proj->tracks[t].pan * 0.02f, -1.0f, 1.0f);
         pan_l[t] = (p <= 0.0f) ? 1.0f : (1.0f - p * 0.7f);
         pan_r[t] = (p >= 0.0f) ? 1.0f : (1.0f + p * 0.7f);
     }
@@ -63,7 +83,6 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
     bool run_dly = (fx->dly_mix > 0u) || (m->dly_mix_sm > 0.002f);
     bool run_rev = (fx->rev_mix > 0u) || (m->rev_mix_sm > 0.002f);
 
-    /* Deterministic buffer hygiene: clear stale FX tails/integrators once auto-bypassed */
     if (!run_flt && (m->flt_l.ic1eq != 0.0f || m->flt_r.ic1eq != 0.0f)) {
         mch_svf_reset(&m->flt_l);
         mch_svf_reset(&m->flt_r);
@@ -80,43 +99,47 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
         memset(m->rev_b2, 0, sizeof(m->rev_b2));
         memset(m->rev_b3, 0, sizeof(m->rev_b3));
         memset(m->rev_lp, 0, sizeof(m->rev_lp));
+        mch_onepole_reset(&m->rev_hp_l);
+        mch_onepole_reset(&m->rev_hp_r);
+        mch_onepole_reset(&m->rev_lp_out_l);
+        mch_onepole_reset(&m->rev_lp_out_r);
         m->rev_last_l = 0.0f;
         m->rev_last_r = 0.0f;
     }
 
-    /* FX 0: Bipolar DJ Filter setup with smooth center deadzone (47..53) */
+    /* FX 0: Bipolar DJ / SID Filter */
     bool flt_is_hp = (fx->flt_cutoff >= 54u);
     bool flt_open  = (fx->flt_cutoff >= 47u && fx->flt_cutoff <= 53u);
     if (run_flt) {
         float fc = 16000.0f;
-        float res = (float)fx->flt_res * 0.0080f;
+        float res = (float)fx->flt_res * 0.0082f;
         if (flt_open) {
             fc = 17500.0f;
             res *= 0.25f;
         } else if (!flt_is_hp) {
             float n = mch_clampf((float)fx->flt_cutoff / 46.0f, 0.0f, 1.0f);
-            fc = 110.0f + n * n * 13500.0f;
+            fc = 120.0f + n * n * 13500.0f;
         } else {
             float n = mch_clampf((float)(fx->flt_cutoff - 54u) / 46.0f, 0.0f, 1.0f);
-            fc = 35.0f + n * n * 5600.0f;
+            fc = 40.0f + n * n * 5800.0f;
         }
         mch_svf_set(&m->flt_l, fc, res, m->sr);
         mch_svf_set(&m->flt_r, fc, res, m->sr);
     }
     float flt_drive = 1.0f + (float)fx->flt_tone * 0.008f;
 
-    /* FX 1: Saturation setup */
-    float sat_drive = 1.0f + (float)fx->sat_drive * 0.065f;
+    /* FX 1: Chip Bitcrush / Tape / Overdrive Saturation */
+    float sat_drive = 1.0f + (float)fx->sat_drive * 0.060f;
     uint8_t sat_mode = fx->sat_mode % 3u;
     if (run_sat) {
-        float lp = 2200.0f + (float)fx->sat_color * 110.0f;
+        float lp = 2800.0f + (float)fx->sat_color * 110.0f;
         mch_onepole_set_lp(&m->sat_lp_l, lp, m->sr);
         mch_onepole_set_lp(&m->sat_lp_r, lp, m->sr);
     }
 
-    /* FX 2: Delay setup (2:1 decimated buffer -> 22.059 kHz effective rate) */
+    /* FX 2: Crisp Synced Tracker Echo (2:1 decimated) */
     uint32_t dly_tap_l = 4096u, dly_tap_r = 4096u;
-    float dly_fb = mch_clampf((float)fx->dly_fb * 0.01f, 0.0f, 0.88f);
+    float dly_fb = mch_clampf((float)fx->dly_fb * 0.0090f, 0.0f, 0.80f);
     if (run_dly) {
         static const float k_div_beats[5] = { 0.25f, 0.50f, 0.75f, 1.00f, 0.375f };
         float beats = k_div_beats[fx->dly_div % 5u];
@@ -126,22 +149,22 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
         if (tap < 128u) tap = 128u;
         if (tap >= MCH_DELAY_MAX_SAMPLES - 64u) tap = MCH_DELAY_MAX_SAMPLES - 64u;
         dly_tap_l = tap;
-        /* Subtle stereo width / ping-pong offset on right tap */
-        dly_tap_r = (tap > 300u) ? (uint32_t)(tap * 3u / 4u) : tap;
-        float lp_hz = 1200.0f + (float)fx->dly_tone * 75.0f;
+        dly_tap_r = is_mono_sid ? tap : ((tap > 300u) ? (uint32_t)(tap * 3u / 4u) : tap);
+        float lp_hz = 1600.0f + (float)fx->dly_tone * 80.0f;
         mch_onepole_set_lp(&m->dly_lp_l, lp_hz, m->sr * 0.5f);
         mch_onepole_set_lp(&m->dly_lp_r, lp_hz, m->sr * 0.5f);
     }
 
-    /* FX 3: Reverb setup (2:1 decimated 4x4 Hadamard FDN) */
-    float rev_fb = 0.52f + (float)fx->rev_decay * 0.0038f; /* max 0.90 */
-    float rev_damp = 0.12f + (float)fx->rev_damp * 0.0068f;
+    /* FX 3: Tight Arcade Room Reverb (2:1 decimated 4x4 Hadamard FDN) */
+    float rev_fb = 0.44f + (float)fx->rev_decay * 0.0038f;
+    float rev_damp = 0.16f + (float)fx->rev_damp * 0.0068f;
     float rev_one_m_damp = 1.0f - rev_damp;
 
-    /* Soft Kick -> Bass Sidechain */
-    float sc_amt = (float)proj->sidechain * 0.0065f; /* up to ~65% ducking */
-    float sc_target = mch_clampf(kick_env * 1.15f, 0.0f, 1.0f);
-    float gain_sm = 0.012f; /* ~2ms smooth anti-click */
+    /* RUL-CHP-002: Fast subtle kick pocket (classic chip keeps Triangle bass crisp, Bitpop pumps slightly) */
+    float sc_scale = ((uint8_t)proj->style == 5u) ? 0.0055f : 0.0028f;
+    float sc_amt = (float)proj->sidechain * sc_scale;
+    float sc_target = mch_clampf(kick_env * 1.05f, 0.0f, 1.0f);
+    float gain_sm = 0.015f;
     float pk_decay = 0.9965f;
 
     float blk_pk[MCH_NUM_TRACKS] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -152,12 +175,12 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
         cmix[t] = mch_clampf((float)proj->tracks[t].chop_mix * 0.01f, 0.0f, 1.0f);
     }
 
-    /* Stage 1: Mix 4 tracks into per-track weighted CHOP bus + untouched DRY bus */
+    /* Stage 1: Mix 4 tracks into CHOP + DRY buses */
     for (uint32_t i = 0u; i < frames; ++i) {
-        if (sc_target > m->sc_env) m->sc_env += (sc_target - m->sc_env) * 0.06f;
-        else m->sc_env += (sc_target - m->sc_env) * 0.0005f;
+        if (sc_target > m->sc_env) m->sc_env += (sc_target - m->sc_env) * 0.09f;
+        else m->sc_env += (sc_target - m->sc_env) * 0.0012f;
         float bass_duck = 1.0f - sc_amt * m->sc_env;
-        if (bass_duck < 0.25f) bass_duck = 0.25f;
+        if (bass_duck < 0.45f) bass_duck = 0.45f;
 
         float cl = 0.0f, cr = 0.0f, dl = 0.0f, dr = 0.0f;
         for (uint8_t t = 0u; t < MCH_NUM_TRACKS; ++t) {
@@ -185,15 +208,14 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
         m->dry_bus_r[i]  = dr;
     }
 
-    /* Stage 2: 27-Key Live CHOP Performance Engine acts strictly on chop_bus */
+    /* Stage 2: 27-Key Live CHOP Performance Engine */
     mch_chop_process(&m->chop, m->chop_bus_l, m->chop_bus_r, frames, (float)proj->bpm);
 
-    /* Stage 3: Recombine dry_bus + chopped bus -> Global FX -> Master Glue + Limiter */
+    /* Stage 3: Global FX -> Mono Sub (<140 Hz) -> Crisp Chiptune Headroom Limiter */
     for (uint32_t i = 0u; i < frames; ++i) {
         float sum_l = m->dry_bus_l[i] + m->chop_bus_l[i];
         float sum_r = m->dry_bus_r[i] + m->chop_bus_r[i];
 
-        /* FX 0: Global Filter (auto-bypassed when mix == 0) */
         if (run_flt) {
             m->flt_mix_sm += (flt_mix_t - m->flt_mix_sm) * 0.008f;
             float lp_l, hp_l, lp_r, hp_r;
@@ -205,11 +227,10 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
             sum_r += (wr - sum_r) * m->flt_mix_sm;
         }
 
-        /* FX 1: Global Saturation (Tape / 12-bit SP / Tube) */
         if (run_sat) {
             m->sat_mix_sm += (sat_mix_t - m->sat_mix_sm) * 0.008f;
             float wl = sum_l, wr = sum_r;
-            if (sat_mode == 1u) { /* 12-bit SP-style sample hold + warm grit */
+            if (sat_mode == 1u) { /* Crisp 8-bit/12-bit DAC crunch */
                 if (++m->sat_hold_cnt >= 2u) {
                     m->sat_hold_cnt = 0u;
                     m->sat_hold_l = mch_soft_clip(wl * sat_drive);
@@ -217,10 +238,10 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
                 }
                 wl = m->sat_hold_l;
                 wr = m->sat_hold_r;
-            } else if (sat_mode == 2u) { /* Warm asymmetric tube */
-                wl = mch_soft_clip(wl * sat_drive + 0.14f * wl * wl);
-                wr = mch_soft_clip(wr * sat_drive + 0.14f * wr * wr);
-            } else { /* Warm analog tape */
+            } else if (sat_mode == 2u) { /* Arcade console amp warmth */
+                wl = mch_soft_clip(wl * sat_drive + 0.12f * wl * wl);
+                wr = mch_soft_clip(wr * sat_drive + 0.12f * wr * wr);
+            } else {
                 wl = mch_soft_clip(wl * sat_drive);
                 wr = mch_soft_clip(wr * sat_drive);
             }
@@ -230,7 +251,6 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
             sum_r += (wr - sum_r) * m->sat_mix_sm;
         }
 
-        /* FX 2: Global Synced Stereo Delay (2:1 decimated -> zero waste & 740ms range!) */
         if (run_dly) {
             m->dly_mix_sm += (dly_mix_t - m->dly_mix_sm) * 0.008f;
             if ((m->dly_decim ^= 1u) == 0u) {
@@ -242,8 +262,8 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
                 dr = mch_onepole_hp(&m->dly_hp_r, mch_onepole_lp(&m->dly_lp_r, dr));
                 float wl = mch_soft_clip(sum_l + dr * dly_fb);
                 float wr = mch_soft_clip(sum_r + dl * dly_fb);
-                m->dly_buf_l[m->dly_w] = (int16_t)(mch_clampf(wl, -1.0f, 1.0f) * 32767.0f);
-                m->dly_buf_r[m->dly_w] = (int16_t)(mch_clampf(wr, -1.0f, 1.0f) * 32767.0f);
+                m->dly_buf_l[m->dly_w] = (int16_t)(mch_clampf(wl, -0.92f, 0.92f) * 32767.0f);
+                m->dly_buf_r[m->dly_w] = (int16_t)(mch_clampf(wr, -0.92f, 0.92f) * 32767.0f);
                 m->dly_w = (m->dly_w + 1u) & (MCH_DELAY_MAX_SAMPLES - 1u);
                 m->dly_last_l = dl;
                 m->dly_last_r = dr;
@@ -252,7 +272,6 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
             sum_r += m->dly_last_r * m->dly_mix_sm;
         }
 
-        /* FX 3: Global 2:1 Decimated 4x4 Hadamard FDN Reverb (auto-bypassed when mix == 0) */
         if (run_rev) {
             m->rev_mix_sm += (rev_mix_t - m->rev_mix_sm) * 0.008f;
             if ((m->rev_decim ^= 1u) == 0u) {
@@ -260,62 +279,93 @@ void mch_mixer_fx_process(mch_mixer_fx_t *m,
                 float x1 = m->rev_b1[m->rev_i1];
                 float x2 = m->rev_b2[m->rev_i2];
                 float x3 = m->rev_b3[m->rev_i3];
-                /* 1-pole damping inside FDN */
-                m->rev_lp[0] = mch_flush_denormal(x0 * rev_one_m_damp + m->rev_lp[0] * rev_damp);
-                m->rev_lp[1] = mch_flush_denormal(x1 * rev_one_m_damp + m->rev_lp[1] * rev_damp);
-                m->rev_lp[2] = mch_flush_denormal(x2 * rev_one_m_damp + m->rev_lp[2] * rev_damp);
-                m->rev_lp[3] = mch_flush_denormal(x3 * rev_one_m_damp + m->rev_lp[3] * rev_damp);
-                float a = m->rev_lp[0], b = m->rev_lp[1], c = m->rev_lp[2], d = m->rev_lp[3];
-                /* Orthogonal 4x4 Hadamard matrix * 0.5 */
-                float y0 = 0.5f * (a + b + c + d);
-                float y1 = 0.5f * (a - b + c - d);
-                float y2 = 0.5f * (a + b - c - d);
-                float y3 = 0.5f * (a - b - c + d);
-                float in_rl = 0.42f * sum_l + 0.14f * sum_r;
-                float in_rr = 0.42f * sum_r + 0.14f * sum_l;
-                m->rev_b0[m->rev_i0] = mch_flush_denormal(in_rl + y0 * rev_fb);
-                m->rev_b1[m->rev_i1] = mch_flush_denormal(in_rr + y1 * rev_fb);
-                m->rev_b2[m->rev_i2] = mch_flush_denormal(in_rl + y2 * rev_fb);
-                m->rev_b3[m->rev_i3] = mch_flush_denormal(in_rr + y3 * rev_fb);
+
+                m->rev_lp[0] = rev_one_m_damp * x0 + rev_damp * m->rev_lp[0];
+                m->rev_lp[1] = rev_one_m_damp * x1 + rev_damp * m->rev_lp[1];
+                m->rev_lp[2] = rev_one_m_damp * x2 + rev_damp * m->rev_lp[2];
+                m->rev_lp[3] = rev_one_m_damp * x3 + rev_damp * m->rev_lp[3];
+
+                float y0 = m->rev_lp[0], y1 = m->rev_lp[1];
+                float y2 = m->rev_lp[2], y3 = m->rev_lp[3];
+
+                float h0 = 0.5f * ( y0 + y1 + y2 + y3);
+                float h1 = 0.5f * ( y0 - y1 + y2 - y3);
+                float h2 = 0.5f * ( y0 + y1 - y2 - y3);
+                float h3 = 0.5f * ( y0 - y1 - y2 + y3);
+
+                float in_m = 0.45f * (sum_l + sum_r);
+                m->rev_b0[m->rev_i0] = mch_soft_clip(in_m + h0 * rev_fb);
+                m->rev_b1[m->rev_i1] = mch_soft_clip(sum_l * 0.45f + h1 * rev_fb);
+                m->rev_b2[m->rev_i2] = mch_soft_clip(sum_r * 0.45f + h2 * rev_fb);
+                m->rev_b3[m->rev_i3] = mch_soft_clip(-in_m * 0.5f + h3 * rev_fb);
+
                 if (++m->rev_i0 >= MCH_REV_D0) m->rev_i0 = 0u;
                 if (++m->rev_i1 >= MCH_REV_D1) m->rev_i1 = 0u;
                 if (++m->rev_i2 >= MCH_REV_D2) m->rev_i2 = 0u;
                 if (++m->rev_i3 >= MCH_REV_D3) m->rev_i3 = 0u;
-                m->rev_last_l = (y0 + y2 * 0.85f - y1 * 0.25f) * 0.56f;
-                m->rev_last_r = (y1 + y3 * 0.85f - y0 * 0.25f) * 0.56f;
+
+                /* RUL-CHP-002: Tight 300 Hz HPF + 7.5 kHz LPF on reverb return */
+                float rl_raw = 0.48f * (y0 + y2);
+                float rr_raw = 0.48f * (y1 + y3);
+                m->rev_last_l = mch_onepole_lp(&m->rev_lp_out_l, mch_onepole_hp(&m->rev_hp_l, rl_raw));
+                m->rev_last_r = mch_onepole_lp(&m->rev_lp_out_r, mch_onepole_hp(&m->rev_hp_r, rr_raw));
             }
             sum_l += m->rev_last_l * m->rev_mix_sm;
             sum_r += m->rev_last_r * m->rev_mix_sm;
         }
 
-        /* Master Bus Glue (gentle SSL-like punch) + Protective Brickwall Limiter */
-        float al = (sum_l < 0.0f ? -sum_l : sum_l);
-        float ar = (sum_r < 0.0f ? -sum_r : sum_r);
-        float pk = (al > ar) ? al : ar;
-        if (pk > m->comp_env) m->comp_env += (pk - m->comp_env) * 0.008f;
-        else m->comp_env += (pk - m->comp_env) * 0.0004f;
-        float glue_g = 1.0f;
-        if (m->comp_env > 0.65f) {
-            glue_g = mch_clampf(1.0f - (m->comp_env - 0.65f) * 0.52f, 0.55f, 1.0f);
-        }
-        sum_l *= glue_g * 1.32f;
-        sum_r *= glue_g * 1.32f;
+        /* Strict mono sub-bass below 140 Hz (and authentic mono focus for C64 SID) */
+        float mid  = 0.5f * (sum_l + sum_r);
+        float side = 0.5f * (sum_l - sum_r);
+        float side_hi = mch_onepole_hp(&m->sub_mono_hp, side);
+        if (is_mono_sid) side_hi *= 0.25f;
+        sum_l = mid + side_hi;
+        sum_r = mid - side_hi;
 
-        /* Brickwall limiter (strict ceiling <= 0.985, zero NaN/Inf) */
-        sum_l = mch_sanitize(mch_soft_clip(sum_l));
-        sum_r = mch_sanitize(mch_soft_clip(sum_r));
-        sum_l = mch_clampf(sum_l, -0.985f, 0.985f);
-        sum_r = mch_clampf(sum_r, -0.985f, 0.985f);
+        /* RUL-CHP-002: Crisp hardware headroom (high threshold 0.72, minimal pump) */
+        float a_l = (sum_l < 0.0f ? -sum_l : sum_l);
+        float a_r = (sum_r < 0.0f ? -sum_r : sum_r);
+        float pk = (a_l > a_r) ? a_l : a_r;
+
+        if (pk > m->comp_env) m->comp_env += (pk - m->comp_env) * 0.015f;
+        else m->comp_env += (pk - m->comp_env) * 0.0006f;
+        float comp_g = 1.0f;
+        if (m->comp_env > 0.72f) {
+            comp_g = 0.72f + (m->comp_env - 0.72f) * 0.55f;
+            comp_g /= m->comp_env;
+        }
+
+        /* Crisp punchy makeup gain */
+        sum_l *= comp_g * 1.16f;
+        sum_r *= comp_g * 1.16f;
+
+        /* Fast brickwall limiter (ceiling 0.96, zero NaN/Inf) */
+        float lp = (sum_l < 0.0f ? -sum_l : sum_l);
+        float rp = (sum_r < 0.0f ? -sum_r : sum_r);
+        float mp = (lp > rp) ? lp : rp;
+        if (mp > m->lim_env) m->lim_env += (mp - m->lim_env) * 0.40f;
+        else m->lim_env += (mp - m->lim_env) * 0.0010f;
+        if (m->lim_env > 0.95f) {
+            float lg = 0.95f / m->lim_env;
+            sum_l *= lg;
+            sum_r *= lg;
+        }
+
+        sum_l = mch_clampf(sum_l, -0.98f, 0.98f);
+        sum_r = mch_clampf(sum_r, -0.98f, 0.98f);
+        if (!(sum_l == sum_l)) sum_l = 0.0f;
+        if (!(sum_r == sum_r)) sum_r = 0.0f;
 
         out_lr[i * 2u]      = sum_l;
         out_lr[i * 2u + 1u] = sum_r;
 
-        float mp = (sum_l < 0.0f ? -sum_l : sum_l);
-        if (mp > blk_mpk) blk_mpk = mp;
+        float om = (sum_l < 0.0f ? -sum_l : sum_l);
+        float or_v = (sum_r < 0.0f ? -sum_r : sum_r);
+        if (or_v > om) om = or_v;
+        if (om > blk_mpk) blk_mpk = om;
 
-        /* Capture scope ring buffer (decimated 1:8 for smooth UI oscilloscope) */
         if ((i & 7u) == 0u) {
-            m->scope[m->scope_w & 63u] = 0.5f * (sum_l + sum_r);
+            m->scope[m->scope_w] = 0.5f * (sum_l + sum_r);
             m->scope_w = (uint8_t)((m->scope_w + 1u) & 63u);
         }
     }
