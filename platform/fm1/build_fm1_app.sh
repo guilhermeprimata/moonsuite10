@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build MOONSUITE 10 (10-IN-1) Firmware for M-VAVE FM-1 (build/moonsuite10.fwsc, FM-1_725)
+# Build MOONSUITE 10 (10-IN-1) Firmware for M-VAVE FM-1 (build/moonsuite10.fwsc, FM-1_744)
 set -e
 
 TC="${JIELI_TOOLCHAIN:?JIELI_TOOLCHAIN must point at the JieLi Linux x86-64 toolchain}"
@@ -114,8 +114,8 @@ $CC -Os -ffunction-sections -fno-builtin -DLDR_SLOT_SWITCH=1 -Wall -Wno-unused-f
 "$TC/common/bin/objcopy" -O binary -j .text "$OUT/loader.elf" "$OUT/loader.bin"
 python3 "$ROOT/tools/pack_ota.py" "$OUT/loader.bin" "$OUT/ota.bin"
 
-echo "[6/6] Packaging build/moonsuite10.fwsc (FM-1_725)..."
-AC79_SDK="$SDK" python3 "$BSP/tools/fm1pkg.py" "$OUT/moonsuite10.bin" "$OUT/ota.bin" "$ROOT/build/moonsuite10.fwsc" --product FM-1_725
+echo "[6/6] Packaging build/moonsuite10.fwsc (FM-1_744)..."
+AC79_SDK="$SDK" python3 "$BSP/tools/fm1pkg.py" "$OUT/moonsuite10.bin" "$OUT/ota.bin" "$ROOT/build/moonsuite10.fwsc" --product FM-1_744
 cp "$OUT/moonsuite10.bin" "$ROOT/build/moonsuite10.bin"
 (cd "$ROOT/build" && sha256sum moonsuite10.fwsc > moonsuite10.fwsc.sha256)
 echo "Done: $ROOT/build/moonsuite10.fwsc"

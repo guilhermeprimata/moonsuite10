@@ -5,7 +5,7 @@
 
 #define FELUCCA_CDC 0
 #define FELUCCA_OTA 1
-#define FELUCCA_ID "FM-1_725"
+#define FELUCCA_ID "FM-1_744"
 #define FELUCCA_USB_MANUFACTURER "Projeto Primata"
 #define FELUCCA_USB_PRODUCT      "MOONSUITE10 FM1"
 #define RING_PUBLISH() __asm__ volatile("" ::: "memory")

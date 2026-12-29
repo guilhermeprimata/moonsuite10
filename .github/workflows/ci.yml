@@ -56,7 +56,7 @@ jobs:
             sleep 5
           done
           test -f "$HOME/.jieli/ac79-sdk/cpu/wl82/tools/uboot.boot"
-      - name: Cross-compile MOONSUITE 10 FM-1 firmware (.fwsc, FM-1_725)
+      - name: Cross-compile MOONSUITE 10 FM-1 firmware (.fwsc, FM-1_744)
         run: |
           export JIELI_TOOLCHAIN="$HOME/.jieli/toolchain"
           export AC79_SDK="$HOME/.jieli/ac79-sdk"
