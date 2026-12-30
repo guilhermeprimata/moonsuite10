@@ -6,5 +6,7 @@
     "groovebox"
   ],
   "play": "https://audiotech.projetoprimata.com/",
-  "verify": "hub-0a3fb146"
+  "verify": "hub-0a3fb146",
+  "image": "docs/card.png",
+  "color": "#FFD700"
 }
